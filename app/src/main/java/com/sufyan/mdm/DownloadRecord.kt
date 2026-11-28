@@ -54,6 +54,8 @@ data class DownloadRecord(
     var nativeId: Long = -1L,
     val kind: String = DlKind.HTTP,
     var connections: Int = 0,      // max connections, 0 = engine default (8); HTTP only
+    var activeConnections: Int = -1, // live connections from the snapshot; -1 = not known yet
+    var maxConnections: Int = 0,   // cap reported by the bridge snapshot; 0 = not reported
     var upSpeed: Long = 0L,        // torrent upload bytes/sec, live only
     var uploaded: Long = 0L,       // torrent bytes uploaded, live only
     var peersLive: Int = -1,       // torrent peers connected, -1 = unknown

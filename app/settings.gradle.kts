@@ -15,11 +15,8 @@ dependencyResolutionManagement {
         maven {
             url = uri("https://github.com/rustls/rustls-platform-verifier/raw/maven-archive/android-release-support/maven/")
         }
-        // youtube-dl-android (yt-dlp + ffmpeg) is published via JitPack, built
-        // from the yausername/youtubedl-android GitHub tags.
-        maven {
-            url = uri("https://jitpack.io")
-        }
+        // youtube-dl-android (yt-dlp + ffmpeg) is published on Maven Central
+        // under io.github.junkfood02.youtubedl-android (0.18.1 in use).
     }
 }
 rootProject.name = "mdm-android"

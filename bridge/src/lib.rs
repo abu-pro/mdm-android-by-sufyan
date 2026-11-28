@@ -12,9 +12,15 @@
 //! - There is no engine `pause()`: pause *is* `Download::cancel()` (the engine
 //!   writes its resume state to disk), and resume is
 //!   `Download::resume_or_start` with the persisted headers.
-//! - `Download::wait(self)` consumes the handle, so `nativeWait` takes the
-//!   handle out of its entry; the entry keeps the outcome, and
-//!   `nativeSnapshot` synthesises the final view from it afterwards.
+//! - `Download::wait(self)` consumes the handle, so `nativeWait` must NOT
+//!   take the handle while the download runs (Fix Round 1: doing so made
+//!   every in-flight `nativeSnapshot` answer "no active download for this
+//!   id" — the app showed 0/0 for the whole transfer — and made
+//!   `nativeCancel` a no-op against the engine). The handle stays in its
+//!   entry, where snapshots read live progress from it; `wait_impl` only
+//!   takes it once its state is terminal, when `wait()` returns at once.
+//!   The entry keeps the outcome afterwards, and `nativeSnapshot`
+//!   synthesises the final view from it.
 //! - `Snapshot`/`Options`/`Request` have no serde impls, so snapshots and
 //!   outcomes are mapped field-by-field into JSON by hand (via serde_json
 //!   values built in this crate).
@@ -85,6 +91,10 @@ struct Entry {
     /// Max simultaneous connections (`Options::max_connections`); None keeps
     /// the engine default (8). Remembered across resume, like the speed limit.
     connections: Mutex<Option<u32>>,
+    /// Bumped every time a fresh handle is installed (start / resume). A
+    /// `wait_impl` that was blocked on an older run notices the bump and
+    /// adopts the current run instead of storing its stale outcome over it.
+    run: AtomicU64,
 }
 
 static REGISTRY: OnceLock<Mutex<HashMap<u64, Arc<Entry>>>> = OnceLock::new();
@@ -440,6 +450,7 @@ fn start_impl_opts(
         last_downloaded: Mutex::new(0),
         speed_limit: Mutex::new(speed_limit),
         connections: Mutex::new(connections),
+        run: AtomicU64::new(0),
     });
     let pairs = lock(&entry.req).1.clone();
     let req = Request {
@@ -536,6 +547,7 @@ fn resume_impl(id: jlong, refresh: Option<(String, Vec<(String, String)>)>) -> b
     };
     *lock(&entry.handle) = Some(dl);
     *lock(&entry.outcome) = None;
+    entry.run.fetch_add(1, Ordering::Relaxed);
     true
 }
 
@@ -614,6 +626,35 @@ pub extern "system" fn Java_com_sufyan_mdmbridge_NativeBridge_nativeLastError<'c
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+/// Core of `nativeSnapshot`, split from the JNI wrapper so host tests can
+/// drive it. Live progress comes from the handle in the entry; once
+/// `wait_impl` has consumed the handle, the stored outcome synthesises the
+/// final view. Unknown id → `{"ok":false,"error":...}`.
+fn snapshot_impl(id: jlong) -> String {
+    match get_entry(id) {
+        None => {
+            let msg = format!("unknown download id {id}");
+            set_last_error(msg.clone());
+            error_json(&msg)
+        }
+        Some(entry) => {
+            let handle = lock(&entry.handle);
+            match handle.as_ref() {
+                Some(dl) => {
+                    let snap = dl.snapshot();
+                    *lock(&entry.last_downloaded) = snap.downloaded;
+                    let max_conn = *lock(&entry.connections);
+                    snapshot_json(&snap, max_conn)
+                }
+                None => match lock(&entry.outcome).as_ref() {
+                    Some(data) => final_snapshot_json(data),
+                    None => error_json("no active download for this id"),
+                },
+            }
+        }
+    }
+}
+
 /// Progress of one download as a JSON string (see `snapshot_json` for the
 /// fields). Unknown id → `{"ok":false,"error":...}`.
 #[unsafe(no_mangle)]
@@ -623,29 +664,7 @@ pub extern "system" fn Java_com_sufyan_mdmbridge_NativeBridge_nativeSnapshot<'ca
     id: jlong,
 ) -> JString<'caller> {
     env.with_env(|env| -> Result<JString<'caller>, JniError> {
-        let json = match get_entry(id) {
-            None => {
-                let msg = format!("unknown download id {id}");
-                set_last_error(msg.clone());
-                error_json(&msg)
-            }
-            Some(entry) => {
-                let handle = lock(&entry.handle);
-                match handle.as_ref() {
-                    Some(dl) => {
-                        let snap = dl.snapshot();
-                        *lock(&entry.last_downloaded) = snap.downloaded;
-                        let max_conn = *lock(&entry.connections);
-                        snapshot_json(&snap, max_conn)
-                    }
-                    None => match lock(&entry.outcome).as_ref() {
-                        Some(data) => final_snapshot_json(data),
-                        None => error_json("no active download for this id"),
-                    },
-                }
-            }
-        };
-        JString::from_str(env, json)
+        JString::from_str(env, snapshot_impl(id))
     })
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
@@ -725,12 +744,141 @@ pub extern "system" fn Java_com_sufyan_mdmbridge_NativeBridge_nativeSetSpeedLimi
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+/// Core of `nativeWait`, split from the JNI wrapper so host tests can drive
+/// it. Blocks until the download under `id` finishes, then returns its
+/// outcome as JSON.
+///
+/// The handle is NOT taken while the download runs (Fix Round 1 — see the
+/// crate docs): it stays in the entry so `snapshot_impl` keeps reporting
+/// live progress and `nativeCancel` can reach the download. This loop only
+/// peeks at the handle's state; once the state is terminal it takes the
+/// handle and calls `wait()`, which by then returns at once with the
+/// authoritative outcome. The outcome is stored on the entry, so
+/// `snapshot_impl` can synthesise the final view and a repeated
+/// `nativeWait` replays the same JSON.
+fn wait_impl(id: jlong) -> String {
+    let entry = match get_entry(id) {
+        Some(e) => e,
+        None => {
+            let msg = format!("unknown download id {id}");
+            set_last_error(msg.clone());
+            return error_json(&msg);
+        }
+    };
+    // A previous wait already finished this download: replay its outcome.
+    if let Some(data) = lock(&entry.outcome).as_ref() {
+        return outcome_json(data);
+    }
+    let mut my_run = entry.run.load(Ordering::Relaxed);
+    // How long the handle slot may stay empty (another waiter finalising, or
+    // a resume mid-swap) before this wait gives up, as the old code did at
+    // once for a handle-less id.
+    let mut empty_since: Option<std::time::Instant> = None;
+    loop {
+        // A resume installed a newer run while we were blocked: its outcome
+        // is the one that matters now. Adopt the current run and keep
+        // waiting on it; never store the stale run's outcome over it.
+        let current_run = entry.run.load(Ordering::Relaxed);
+        if current_run != my_run {
+            my_run = current_run;
+            if let Some(data) = lock(&entry.outcome).as_ref() {
+                return outcome_json(data);
+            }
+        }
+        enum Peek {
+            Running,
+            Terminal,
+            Empty,
+        }
+        let peek = {
+            let slot = lock(&entry.handle);
+            match slot.as_ref() {
+                Some(dl) => match dl.snapshot().state {
+                    State::Done | State::Failed | State::Cancelled => Peek::Terminal,
+                    _ => Peek::Running,
+                },
+                None => Peek::Empty,
+            }
+        };
+        match peek {
+            Peek::Running => {
+                empty_since = None;
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Peek::Empty => {
+                // Another waiter took the handle and is finalising, or a
+                // resume is mid-swap: the stored outcome (or a fresh handle)
+                // appears within moments. Only a long-empty entry is the
+                // old "nothing to wait for" case.
+                if let Some(data) = lock(&entry.outcome).as_ref() {
+                    return outcome_json(data);
+                }
+                let since = empty_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() > std::time::Duration::from_secs(15) {
+                    return error_json("nothing to wait for: no active download for this id");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Peek::Terminal => {
+                let handle = lock(&entry.handle).take();
+                let dl = match handle {
+                    Some(dl) => dl,
+                    None => continue, // another waiter took it; loop into Empty
+                };
+                // A resume may have swapped in a fresh handle between the
+                // peek and the take: only consume a handle that is really
+                // finished. A still-running one goes back into its slot —
+                // or, if a newer handle already took the slot, it belongs
+                // to a superseded run and is retired like `resume_impl`
+                // retires handles (cancel, then drop).
+                let state = dl.snapshot().state;
+                if !matches!(state, State::Done | State::Failed | State::Cancelled) {
+                    let mut slot = lock(&entry.handle);
+                    if slot.is_none() {
+                        *slot = Some(dl);
+                    } else {
+                        drop(slot);
+                        dl.cancel();
+                        drop(dl);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    continue;
+                }
+                let data = match runtime().block_on(dl.wait()) {
+                    Ok(outcome) => make_outcome(
+                        true,
+                        outcome.path.to_string_lossy().into_owned(),
+                        outcome.size,
+                        None,
+                        outcome
+                            .checksum_warning
+                            .as_ref()
+                            .map(|a| format!("{a:?}")),
+                    ),
+                    Err(e) => make_outcome(false, String::new(), 0, Some(e.to_string()), None),
+                };
+                // Store only if this run is still the entry's current run;
+                // a resume that raced us owns the entry now, and the loop
+                // adopts its run instead of clobbering it.
+                if entry.run.load(Ordering::Relaxed) == my_run {
+                    let json = outcome_json(&data);
+                    *lock(&entry.outcome) = Some(data);
+                    return json;
+                }
+                my_run = entry.run.load(Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// Block until the download finishes, then return its outcome as JSON:
 /// `{"ok":true,"status":"done","path":...,"size":...,"checksumWarning":...}`
 /// or `{"ok":false,"status":"error","error":...}`. MUST be called on a
 /// background thread — it blocks the calling thread for the whole download.
-/// Consumes the engine handle; afterwards `nativeSnapshot` answers from the
-/// stored outcome, and calling `nativeWait` again returns the same JSON.
+/// The engine handle stays in its registry entry while the download runs
+/// (so snapshots stay live); it is consumed only once the download is
+/// finished, after which `nativeSnapshot` answers from the stored outcome
+/// and calling `nativeWait` again returns the same JSON.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_sufyan_mdmbridge_NativeBridge_nativeWait<'caller>(
     mut env: EnvUnowned<'caller>,
@@ -738,41 +886,7 @@ pub extern "system" fn Java_com_sufyan_mdmbridge_NativeBridge_nativeWait<'caller
     id: jlong,
 ) -> JString<'caller> {
     env.with_env(|env| -> Result<JString<'caller>, JniError> {
-        let json = match get_entry(id) {
-            None => {
-                let msg = format!("unknown download id {id}");
-                set_last_error(msg.clone());
-                error_json(&msg)
-            }
-            Some(entry) => {
-                let handle = lock(&entry.handle).take();
-                match handle {
-                    Some(dl) => {
-                        let data = match runtime().block_on(dl.wait()) {
-                            Ok(outcome) => make_outcome(
-                                true,
-                                outcome.path.to_string_lossy().into_owned(),
-                                outcome.size,
-                                None,
-                                outcome
-                                    .checksum_warning
-                                    .as_ref()
-                                    .map(|a| format!("{a:?}")),
-                            ),
-                            Err(e) => make_outcome(false, String::new(), 0, Some(e.to_string()), None),
-                        };
-                        let json = outcome_json(&data);
-                        *lock(&entry.outcome) = Some(data);
-                        json
-                    }
-                    None => match lock(&entry.outcome).as_ref() {
-                        Some(data) => outcome_json(data),
-                        None => error_json("nothing to wait for: no active download for this id"),
-                    },
-                }
-            }
-        };
-        JString::from_str(env, json)
+        JString::from_str(env, wait_impl(id))
     })
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
@@ -1228,4 +1342,244 @@ pub extern "system" fn Java_com_sufyan_mdmbridge_NativeBridge_nativeTorrentResum
 fn init_tls_impl(_env: &mut Env, _context: JObject) -> bool {
     set_last_error("TLS platform-verifier init is Android-only");
     false
+}
+
+// ---------------------------------------------------------------------------
+// Host tests — `cargo test` (no Android target). These drive the same
+// *_impl functions the JNI wrappers call, including the Fix Round 1
+// regression: snapshots taken WHILE a wait is blocked on a live download
+// must report real progress (they used to answer
+// {"ok":false,"error":"no active download for this id"} for the whole
+// transfer, because nativeWait had taken the handle out of its entry).
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// The keys the Kotlin poller reads (`DownloadManager.pollSnapshot`:
+    /// `ok`, `downloaded`, `size`, `speed`, `state`, `error`, plus the
+    /// `connections` array and `maxConnections`) must all be present with
+    /// live values in a mid-download snapshot.
+    #[test]
+    fn snapshot_json_carries_the_pollers_keys() {
+        let snap = Snapshot {
+            state: State::Downloading,
+            url: Url::parse("https://example.com/file.bin").unwrap(),
+            file: Some(PathBuf::from("/tmp/file.bin")),
+            size: Some(10_000_000),
+            downloaded: 2_500_000,
+            resumable: Some(true),
+            segments: vec![mdm_engine::download::SegmentView {
+                start: 0,
+                cursor: 2_500_000,
+                end: 10_000_000,
+            }],
+            connections: vec![
+                mdm_engine::download::ConnView {
+                    id: 0,
+                    downloaded: 1_500_000,
+                    status: ConnStatus::Receiving,
+                    speed: 300_000,
+                },
+                mdm_engine::download::ConnView {
+                    id: 1,
+                    downloaded: 1_000_000,
+                    status: ConnStatus::Receiving,
+                    speed: 200_000,
+                },
+            ],
+            error: None,
+            failure: None,
+            events: vec![],
+            at_service: None,
+            server: None,
+            finishing: None,
+            kept: None,
+            checksum_warning: None,
+        };
+        let json = snapshot_json(&snap, Some(8));
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["ok"], serde_json::json!(true));
+        assert_eq!(v["state"], "downloading");
+        assert_eq!(v["downloaded"], 2_500_000);
+        assert_eq!(v["size"], 10_000_000);
+        // speed is the sum of the per-connection speeds.
+        assert_eq!(v["speed"], 500_000);
+        assert_eq!(v["maxConnections"], 8);
+        let conns = v["connections"].as_array().unwrap();
+        assert_eq!(conns.len(), 2);
+        assert_eq!(conns[0]["downloaded"], 1_500_000);
+        assert_eq!(conns[0]["speed"], 300_000);
+        assert_eq!(conns[0]["status"], "receiving");
+    }
+
+    /// A throttled HTTP/1.1 server with Range support on 127.0.0.1, so a
+    /// multi-megabyte download stays in flight long enough to poll.
+    /// Each connection is throttled independently, like a real server.
+    fn throttled_server(payload_len: usize, chunk: usize, pause: std::time::Duration) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let payload: Arc<Vec<u8>> =
+            Arc::new((0..payload_len).map(|i| (i % 251) as u8).collect());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let payload = Arc::clone(&payload);
+                std::thread::spawn(move || serve_conn(stream, payload, chunk, pause));
+            }
+        });
+        format!("http://127.0.0.1:{port}/file.bin")
+    }
+
+    fn serve_conn(
+        mut stream: std::net::TcpStream,
+        payload: Arc<Vec<u8>>,
+        chunk: usize,
+        pause: std::time::Duration,
+    ) {
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !buf.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(0) => return,
+                Ok(_) => buf.push(byte[0]),
+                Err(_) => return,
+            }
+            if buf.len() > 64 * 1024 {
+                return;
+            }
+        }
+        let req = String::from_utf8_lossy(&buf).into_owned();
+        let total = payload.len() as u64;
+        if req.starts_with("HEAD") {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+            return;
+        }
+        let mut start = 0u64;
+        let mut end = total.saturating_sub(1);
+        let mut status = "200 OK";
+        let mut content_range = String::new();
+        for line in req.lines() {
+            if line.to_ascii_lowercase().starts_with("range:") {
+                if let Some(spec) = line.split('=').nth(1) {
+                    let mut parts = spec.trim().splitn(2, '-');
+                    if let Ok(s) = parts.next().unwrap_or("").trim().parse::<u64>() {
+                        start = s.min(total - 1);
+                    }
+                    if let Ok(e) = parts.next().unwrap_or("").trim().parse::<u64>() {
+                        end = e.min(total - 1);
+                    }
+                    status = "206 Partial Content";
+                    content_range =
+                        format!("Content-Range: bytes {start}-{end}/{total}\r\n");
+                }
+            }
+        }
+        if end < start {
+            end = start;
+        }
+        let len = end - start + 1;
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\n{content_range}Connection: close\r\n\r\n"
+        );
+        if stream.write_all(head.as_bytes()).is_err() {
+            return;
+        }
+        let body = &payload[start as usize..=end as usize];
+        for part in body.chunks(chunk) {
+            if stream.write_all(part).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            std::thread::sleep(pause);
+        }
+    }
+
+    /// The regression test for the 0/0 bug: start a real download through
+    /// the bridge, block in `wait_impl` on another thread (exactly what
+    /// the app does at start), and poll `snapshot_impl` meanwhile — the
+    /// app polls it once a second. Mid-download snapshots must be
+    /// `ok:true` with growing `downloaded` and the real `size`.
+    #[test]
+    fn progress_is_live_while_wait_is_blocked() {
+        let dir = std::env::temp_dir().join(format!(
+            "mdm-bridge-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("file.bin");
+        let payload_len = 12 * 1024 * 1024usize;
+        // ~16 KiB every 40 ms per connection ≈ 400 KB/s per connection:
+        // slow enough to poll mid-flight even with several connections.
+        let url = throttled_server(payload_len, 16 * 1024, std::time::Duration::from_millis(40));
+        let id = start_impl(&url, dest.to_str().unwrap(), "");
+        assert!(id > 0, "start failed: {}", lock(&LAST_ERROR).clone());
+
+        // The app calls nativeWait immediately; it must not starve snapshots.
+        let wait_thread = std::thread::spawn(move || wait_impl(id));
+
+        let mut saw_live_progress = false;
+        let mut last_downloaded = 0u64;
+        let mut sample_json = String::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while std::time::Instant::now() < deadline {
+            let raw = snapshot_impl(id);
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                v["ok"],
+                serde_json::json!(true),
+                "snapshot during download must be ok, got: {raw}"
+            );
+            let downloaded = v["downloaded"].as_u64().unwrap();
+            if v["state"] == "downloading" && downloaded > 0 {
+                assert_eq!(v["size"].as_u64(), Some(payload_len as u64));
+                assert!(
+                    downloaded >= last_downloaded,
+                    "downloaded went backwards: {downloaded} < {last_downloaded}"
+                );
+                last_downloaded = downloaded;
+                saw_live_progress = true;
+                sample_json = raw;
+            }
+            if v["state"] == "done" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        assert!(
+            saw_live_progress,
+            "never saw a live mid-download snapshot (the 0/0 bug)"
+        );
+        // Kept for the result write-up: a real mid-download snapshot.
+        println!("MID-DOWNLOAD-SNAPSHOT: {sample_json}");
+
+        let outcome = wait_thread.join().unwrap();
+        let ov: serde_json::Value = serde_json::from_str(&outcome).unwrap();
+        assert_eq!(ov["ok"], serde_json::json!(true), "wait outcome: {outcome}");
+        assert_eq!(ov["status"], "done");
+        assert_eq!(ov["size"].as_u64(), Some(payload_len as u64));
+
+        // After the wait, snapshots synthesise the final view.
+        let raw = snapshot_impl(id);
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["state"], "done");
+        assert_eq!(v["downloaded"].as_u64(), Some(payload_len as u64));
+        assert_eq!(v["size"].as_u64(), Some(payload_len as u64));
+        assert_eq!(
+            std::fs::metadata(&dest).unwrap().len(),
+            payload_len as u64,
+            "the downloaded file must be complete on disk"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

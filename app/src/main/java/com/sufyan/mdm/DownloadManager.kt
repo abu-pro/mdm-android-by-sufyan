@@ -24,6 +24,7 @@ data class ProbeResult(
     val finalUrl: String = "",
     val size: Long = -1L,
     val fileName: String = "",
+    val webPage: Boolean = false,
     val error: String = ""
 )
 
@@ -79,7 +80,8 @@ class DownloadManager(private val appContext: Context) {
                         ok = true,
                         finalUrl = json.optString("finalUrl", url),
                         size = if (json.isNull("size")) -1L else json.optLong("size", -1L),
-                        fileName = json.optString("fileName", "")
+                        fileName = json.optString("fileName", ""),
+                        webPage = json.optBoolean("webPage", false)
                     )
                 } else {
                     ProbeResult(ok = false, error = json.optString("error", "Probe failed"))
@@ -217,6 +219,7 @@ class DownloadManager(private val appContext: Context) {
         record.status = DlStatus.PAUSED
         record.speed = 0
         record.upSpeed = 0
+        record.activeConnections = -1
         emit()
         persist()
         if (record.kind == DlKind.VIDEO) {
@@ -492,7 +495,12 @@ class DownloadManager(private val appContext: Context) {
             if (record.status == DlStatus.PAUSED) return@launch
             if (outcome.ok) {
                 val finalFile = VideoEngine.findFinalFile(folder)
-                if (finalFile != null) {
+                if (finalFile == null) {
+                    record.status = DlStatus.FAILED
+                    record.error = "yt-dlp finished but no output file was found"
+                } else if (
+                    LinkRouting.extensionOf(finalFile.name) in LinkRouting.VIDEO_FILE_EXTENSIONS
+                ) {
                     record.destPath = finalFile.absolutePath
                     record.fileName = finalFile.name
                     record.size = finalFile.length()
@@ -500,8 +508,19 @@ class DownloadManager(private val appContext: Context) {
                     record.status = DlStatus.COMPLETED
                     record.error = null
                 } else {
+                    // Fix Round 1: yt-dlp "succeeded" but produced no video
+                    // (an audio-only page, a thumbnail, …). That is a
+                    // failure with a clear reason, never a Completed video.
+                    val ext = LinkRouting.extensionOf(finalFile.name)
                     record.status = DlStatus.FAILED
-                    record.error = "yt-dlp finished but no output file was found"
+                    record.error = when {
+                        ext in LinkRouting.IMAGE_FILE_EXTENSIONS ->
+                            "Only an image/thumbnail was downloaded — no video found on that page."
+                        ext in LinkRouting.AUDIO_FILE_EXTENSIONS ->
+                            "Only audio was found on that page — there is no video stream to download."
+                        else ->
+                            "yt-dlp finished, but the result (.$ext) is not a video file."
+                    }
                 }
             } else {
                 record.status = DlStatus.FAILED
@@ -512,6 +531,14 @@ class DownloadManager(private val appContext: Context) {
             persist()
         }
     }
+
+    /**
+     * True when a finished HTTP download is really a web page: the pasted
+     * URL was not a direct file link, yet the bytes on disk are HTML.
+     */
+    private fun isWebPageResult(record: DownloadRecord): Boolean =
+        !LinkRouting.hasDirectFileExtension(record.url) &&
+            LinkRouting.isWebPageFile(File(record.destPath))
 
     /** nativeWait blocks for the whole download — always on Dispatchers.IO. */
     private suspend fun awaitOutcome(record: DownloadRecord, gen: Int, id: Long) {
@@ -526,13 +553,26 @@ class DownloadManager(private val appContext: Context) {
         try {
             val json = JSONObject(outcomeJson)
             if (json.optBoolean("ok") && json.optString("status") == "done") {
-                record.status = DlStatus.COMPLETED
-                val sz = if (json.isNull("size")) -1L else json.optLong("size", -1L)
-                if (sz >= 0) {
-                    record.size = sz
-                    record.downloaded = sz
+                if (isWebPageResult(record)) {
+                    // Safety net behind the add-time routing (Fix Round 1):
+                    // the "file" is a web page. Fail it loudly and remove
+                    // the junk instead of presenting a saved web page as a
+                    // completed download.
+                    record.status = DlStatus.FAILED
+                    record.error = "This link downloaded a web page, not a file. " +
+                        "Video pages are downloaded as videos automatically — " +
+                        "paste the link again and it will be routed to the video engine."
+                    record.downloaded = 0
+                    deleteDownloadFiles(record.destPath)
+                } else {
+                    record.status = DlStatus.COMPLETED
+                    val sz = if (json.isNull("size")) -1L else json.optLong("size", -1L)
+                    if (sz >= 0) {
+                        record.size = sz
+                        record.downloaded = sz
+                    }
+                    record.error = null
                 }
-                record.error = null
             } else {
                 record.status = DlStatus.FAILED
                 record.error = json.optString("error", "Download failed")
@@ -599,6 +639,20 @@ class DownloadManager(private val appContext: Context) {
             record.speed = newSpeed
             changed = true
         }
+        // Live connection count + the cap the bridge reports (Fix Round 1:
+        // the item now shows how many connections are actually at work).
+        val conns = json.optJSONArray("connections")
+        if (conns != null && conns.length() != record.activeConnections) {
+            record.activeConnections = conns.length()
+            changed = true
+        }
+        if (!json.isNull("maxConnections")) {
+            val cap = json.optInt("maxConnections", 0)
+            if (cap != record.maxConnections) {
+                record.maxConnections = cap
+                changed = true
+            }
+        }
         val mapped = when (json.optString("state")) {
             "probing" -> DlStatus.PROBING
             "downloading", "verifying", "merging", "completing" -> DlStatus.DOWNLOADING
@@ -614,6 +668,7 @@ class DownloadManager(private val appContext: Context) {
             }
             if (mapped in listOf(DlStatus.COMPLETED, DlStatus.FAILED, DlStatus.PAUSED)) {
                 record.speed = 0
+                record.activeConnections = -1
                 persist()
             }
             changed = true

@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -110,22 +109,16 @@ fun SettingsScreen() {
         var defaultConnections by remember {
             mutableStateOf(prefs.getInt(SettingsPrefs.KEY_DEFAULT_CONNECTIONS, 0))
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            for ((value, label) in listOf(
-                0 to "Default", 1 to "1", 4 to "4", 8 to "8", 16 to "16", 32 to "32"
-            )) {
-                FilterChip(
-                    selected = defaultConnections == value,
-                    onClick = {
-                        defaultConnections = value
-                        prefs.edit()
-                            .putInt(SettingsPrefs.KEY_DEFAULT_CONNECTIONS, value)
-                            .apply()
-                    },
-                    label = { Text(label) }
-                )
+        OptionSelector(
+            options = CONNECTION_OPTIONS,
+            selected = defaultConnections,
+            onSelect = { value ->
+                defaultConnections = value
+                prefs.edit()
+                    .putInt(SettingsPrefs.KEY_DEFAULT_CONNECTIONS, value)
+                    .apply()
             }
-        }
+        )
 
         HorizontalDivider()
 
@@ -139,22 +132,16 @@ fun SettingsScreen() {
         var videoQuality by remember {
             mutableStateOf(prefs.getString(SettingsPrefs.KEY_VIDEO_QUALITY, "720") ?: "720")
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            for ((value, label) in listOf(
-                "360" to "360p", "720" to "720p", "best" to "Best"
-            )) {
-                FilterChip(
-                    selected = videoQuality == value,
-                    onClick = {
-                        videoQuality = value
-                        prefs.edit()
-                            .putString(SettingsPrefs.KEY_VIDEO_QUALITY, value)
-                            .apply()
-                    },
-                    label = { Text(label) }
-                )
+        OptionSelector(
+            options = VIDEO_QUALITY_OPTIONS,
+            selected = videoQuality,
+            onSelect = { value ->
+                videoQuality = value
+                prefs.edit()
+                    .putString(SettingsPrefs.KEY_VIDEO_QUALITY, value)
+                    .apply()
             }
-        }
+        )
 
         HorizontalDivider()
 
@@ -209,7 +196,7 @@ fun SettingsScreen() {
         InfoRow("Download engine", "mdm-engine (Rust), via JNI bridge")
         InfoRow("Torrent engine", "mdm-torrent (librqbit), via JNI bridge")
         InfoRow("Video engine", "yt-dlp + ffmpeg (youtube-dl-android)")
-        InfoRow("App version", "0.4.0")
+        InfoRow("App version", "1.0.1")
     }
 }
 

@@ -4,6 +4,7 @@ import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
@@ -58,6 +60,8 @@ import com.sufyan.mdm.DownloadManager
 import com.sufyan.mdm.DownloadRecord
 import com.sufyan.mdm.DownloadService
 import com.sufyan.mdm.Exporter
+import com.sufyan.mdm.LinkRoute
+import com.sufyan.mdm.LinkRouting
 import com.sufyan.mdm.ProbeResult
 import com.sufyan.mdm.SettingsPrefs
 import kotlinx.coroutines.Dispatchers
@@ -122,29 +126,35 @@ fun DownloadsScreen(manager: DownloadManager) {
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    "No downloads yet.\nTap + to add one.",
+                    "No downloads yet.\nTap + to add a link, magnet, .torrent file or video.",
                     textAlign = TextAlign.Center,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         } else {
-            LazyColumn(
-                Modifier.fillMaxSize().padding(padding),
-                contentPadding = PaddingValues(12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                items(records, key = { it.localId }) { record ->
-                    DownloadItem(
-                        record = record,
-                        manager = manager,
-                        onSpeedLimit = { limitTarget = record },
-                        onExport = {
-                            scope.launch {
-                                val result = Exporter.exportToPublicDownloads(context, record)
-                                Toast.makeText(context, result.message, Toast.LENGTH_LONG).show()
+            val active = records.filter { it.status in DlStatus.ACTIVE }
+            Column(Modifier.fillMaxSize().padding(padding)) {
+                if (active.isNotEmpty()) {
+                    AggregateSpeedStrip(active)
+                }
+                LazyColumn(
+                    Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(records, key = { it.localId }) { record ->
+                        DownloadItem(
+                            record = record,
+                            manager = manager,
+                            onSpeedLimit = { limitTarget = record },
+                            onExport = {
+                                scope.launch {
+                                    val result = Exporter.exportToPublicDownloads(context, record)
+                                    Toast.makeText(context, result.message, Toast.LENGTH_LONG).show()
+                                }
                             }
-                        }
-                    )
+                        )
+                    }
                 }
             }
         }
@@ -239,6 +249,63 @@ fun DownloadsScreen(manager: DownloadManager) {
     }
 }
 
+/**
+ * Aggregate speed meter pinned above the list while anything is active
+ * (Fix Round 1): total current speed across all active downloads, the
+ * active count, and an overall percent when every size is known — the
+ * same figures the foreground-service notification shows.
+ */
+@Composable
+private fun AggregateSpeedStrip(active: List<DownloadRecord>) {
+    val totalSpeed = active.sumOf { it.speed }
+    val percent = if (active.all { it.size > 0 }) {
+        val totalSize = active.sumOf { it.size }
+        if (totalSize > 0) {
+            (active.sumOf { it.downloaded } * 100 / totalSize).toInt()
+        } else {
+            null
+        }
+    } else {
+        null
+    }
+    Card(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 12.dp, end = 12.dp, top = 12.dp)
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                Icons.Filled.Speed,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "Total speed",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    formatSpeed(totalSpeed),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            Text(
+                buildString {
+                    append("${active.size} active")
+                    if (percent != null) append(" • $percent%")
+                },
+                style = MaterialTheme.typography.bodyMedium
+            )
+        }
+    }
+}
+
 @Composable
 private fun DownloadItem(
     record: DownloadRecord,
@@ -276,6 +343,25 @@ private fun DownloadItem(
             }
             Spacer(Modifier.height(8.dp))
 
+            // Live speed meter: big and first, while bytes are moving.
+            if (record.status == DlStatus.DOWNLOADING) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Filled.Speed,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        speedHeadline(record),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+
             if (record.status in DlStatus.ACTIVE || record.status == DlStatus.PAUSED) {
                 val progress = if (record.size > 0) {
                     (record.downloaded.toFloat() / record.size.toFloat()).coerceIn(0f, 1f)
@@ -294,6 +380,7 @@ private fun DownloadItem(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            SourceLine(record)
             if (record.status == DlStatus.FAILED && !record.error.isNullOrBlank()) {
                 Text(
                     record.error!!,
@@ -308,12 +395,14 @@ private fun DownloadItem(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            if (record.kind == DlKind.HTTP && record.connections > 0) {
-                Text(
-                    "Connections: ${record.connections}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            if (record.kind == DlKind.HTTP) {
+                connectionsText(record)?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
 
             Row(
@@ -357,6 +446,72 @@ private fun DownloadItem(
     }
 }
 
+/** The big live-speed figure on an active item (torrents show both ways). */
+private fun speedHeadline(record: DownloadRecord): String =
+    if (record.kind == DlKind.TORRENT) {
+        "↓ ${formatSpeed(record.speed)} • ↑ ${formatSpeed(record.upSpeed)}"
+    } else {
+        formatSpeed(record.speed)
+    }
+
+/**
+ * Where a download comes from: the URL's host day-to-day; tap to expand to
+ * the full address (long magnet links and URLs stay readable collapsed).
+ */
+@Composable
+private fun SourceLine(record: DownloadRecord) {
+    var expanded by remember(record.localId) { mutableStateOf(false) }
+    val (short, full) = sourceTexts(record)
+    Text(
+        text = if (expanded) "Source: $full" else "Source: $short",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = if (expanded) Int.MAX_VALUE else 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { expanded = !expanded }
+    )
+}
+
+private fun sourceTexts(record: DownloadRecord): Pair<String, String> =
+    when {
+        record.kind == DlKind.TORRENT &&
+            record.url.startsWith("magnet:", ignoreCase = true) ->
+            "Magnet link" to record.url
+        record.kind == DlKind.TORRENT ->
+            "Torrent file: ${java.io.File(record.url).name}" to record.url
+        else -> (hostOf(record.url) ?: record.url) to record.url
+    }
+
+private fun hostOf(url: String): String? =
+    try {
+        java.net.URI(url).host
+    } catch (e: Exception) {
+        null
+    }
+
+/**
+ * The connections line for HTTP items, from real snapshot data only: the
+ * live count of connections at work while downloading, and the cap the
+ * download runs under (the user's choice, else the bridge-reported cap,
+ * else the engine's documented default of 8).
+ */
+private fun connectionsText(record: DownloadRecord): String? {
+    val max = when {
+        record.connections > 0 -> record.connections
+        record.maxConnections > 0 -> record.maxConnections
+        else -> 8
+    }
+    return when {
+        record.status == DlStatus.DOWNLOADING && record.activeConnections >= 0 ->
+            "Connections: ${record.activeConnections} active of $max max"
+        record.status in DlStatus.ACTIVE || record.status == DlStatus.PAUSED ->
+            "Max connections: $max"
+        else -> null
+    }
+}
+
 private fun detailText(record: DownloadRecord): String {
     val percent = if (record.size > 0) {
         " • ${(record.downloaded * 100 / record.size)}%"
@@ -368,7 +523,7 @@ private fun detailText(record: DownloadRecord): String {
             DlStatus.QUEUED -> "Video • Queued • ${formatBytes(record.downloaded)} / ${formatBytes(record.size)}"
             DlStatus.PROBING -> "Video • Starting…"
             DlStatus.DOWNLOADING ->
-                "Video • ${formatBytes(record.downloaded)} / ${formatBytes(record.size)}$percent • ${formatSpeed(record.speed)}"
+                "Video • Downloading • ${formatBytes(record.downloaded)} / ${formatBytes(record.size)}$percent"
             DlStatus.PAUSED ->
                 "Video • Paused • ${formatBytes(record.downloaded)} / ${formatBytes(record.size)}$percent"
             DlStatus.COMPLETED -> "Video • Completed • ${formatBytes(record.size)}"
@@ -388,8 +543,7 @@ private fun detailText(record: DownloadRecord): String {
             DlStatus.PROBING ->
                 "Fetching metadata / checking… • ${formatBytes(record.downloaded)} / ${formatBytes(record.size)}"
             DlStatus.DOWNLOADING ->
-                "${formatBytes(record.downloaded)} / ${formatBytes(record.size)}$percent • " +
-                    "↓ ${formatSpeed(record.speed)} • ↑ ${formatSpeed(record.upSpeed)}$peers"
+                "Downloading • ${formatBytes(record.downloaded)} / ${formatBytes(record.size)}$percent$peers"
             DlStatus.PAUSED ->
                 "Paused • ${formatBytes(record.downloaded)} / ${formatBytes(record.size)}$percent$peers"
             DlStatus.COMPLETED ->
@@ -402,7 +556,7 @@ private fun detailText(record: DownloadRecord): String {
         DlStatus.QUEUED -> "Queued • ${formatBytes(record.downloaded)} / ${formatBytes(record.size)}"
         DlStatus.PROBING -> "Probing… • ${formatBytes(record.downloaded)} / ${formatBytes(record.size)}"
         DlStatus.DOWNLOADING ->
-            "${formatBytes(record.downloaded)} / ${formatBytes(record.size)}$percent • ${formatSpeed(record.speed)}"
+            "Downloading • ${formatBytes(record.downloaded)} / ${formatBytes(record.size)}$percent"
         DlStatus.PAUSED ->
             "Paused • ${formatBytes(record.downloaded)} / ${formatBytes(record.size)}$percent"
         DlStatus.COMPLETED -> "Completed • ${formatBytes(record.size)}"
@@ -412,15 +566,6 @@ private fun detailText(record: DownloadRecord): String {
 }
 
 private enum class AddMode { LINK, MAGNET, FILE, VIDEO }
-
-private val CONNECTION_CHOICES: List<Pair<Int, String>> = listOf(
-    0 to "Default",
-    1 to "1",
-    4 to "4",
-    8 to "8",
-    16 to "16",
-    32 to "32"
-)
 
 @Composable
 private fun AddDownloadDialog(
@@ -441,6 +586,7 @@ private fun AddDownloadDialog(
     var probing by remember { mutableStateOf(false) }
     var probeInfo by remember { mutableStateOf("") }
     var probedSize by remember { mutableStateOf(-1L) }
+    var probedWebPage by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     AlertDialog(
@@ -476,35 +622,54 @@ private fun AddDownloadDialog(
                 Spacer(Modifier.height(12.dp))
                 when (mode) {
                     AddMode.LINK -> {
+                        val trimmedUrl = url.trim()
+                        val routedToVideo = trimmedUrl.startsWith("http", ignoreCase = true) &&
+                            (probedWebPage || LinkRouting.route(trimmedUrl) == LinkRoute.VIDEO)
                         OutlinedTextField(
                             value = url,
-                            onValueChange = { url = it },
+                            onValueChange = {
+                                url = it
+                                probedWebPage = false
+                            },
                             label = { Text("URL") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
-                        Spacer(Modifier.height(10.dp))
-                        OutlinedTextField(
-                            value = name,
-                            onValueChange = { name = it },
-                            label = { Text("File name (optional)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            "Connections",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            for ((value, label) in CONNECTION_CHOICES) {
-                                FilterChip(
-                                    selected = connections == value,
-                                    onClick = { connections = value },
-                                    label = { Text(label) }
-                                )
-                            }
+                        if (routedToVideo) {
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                if (LinkRouting.isVideoHost(trimmedUrl)) {
+                                    "Video page detected — this downloads the video " +
+                                        "itself, not the web page."
+                                } else {
+                                    "This link is a web page, not a direct file — " +
+                                        "the video engine will try to extract the media from it."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        if (!routedToVideo) {
+                            Spacer(Modifier.height(10.dp))
+                            OutlinedTextField(
+                                value = name,
+                                onValueChange = { name = it },
+                                label = { Text("File name (optional)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                "Connections",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            OptionSelector(
+                                options = CONNECTION_OPTIONS,
+                                selected = connections,
+                                onSelect = { connections = it }
+                            )
                         }
                         if (probeInfo.isNotEmpty()) {
                             Spacer(Modifier.height(10.dp))
@@ -558,7 +723,17 @@ private fun AddDownloadDialog(
             when (mode) {
                 AddMode.LINK -> TextButton(
                     enabled = url.isNotBlank(),
-                    onClick = { onStart(url.trim(), name.trim(), probedSize, connections) }
+                    onClick = {
+                        val u = url.trim()
+                        // Fix Round 1 routing: video pages and other page
+                        // URLs go to the yt-dlp engine, never the HTTP
+                        // engine (which would save the web page itself).
+                        if (probedWebPage || LinkRouting.route(u) == LinkRoute.VIDEO) {
+                            onStartVideo(u)
+                        } else {
+                            onStart(u, name.trim(), probedSize, connections)
+                        }
+                    }
                 ) {
                     Text("Start")
                 }
@@ -592,6 +767,7 @@ private fun AddDownloadDialog(
                                 probing = false
                                 if (result.ok) {
                                     probedSize = result.size
+                                    probedWebPage = result.webPage
                                     if (result.fileName.isNotBlank() && name.isBlank()) {
                                         name = result.fileName
                                     }
@@ -599,6 +775,9 @@ private fun AddDownloadDialog(
                                         append("Size: ${formatBytes(result.size)}")
                                         if (result.fileName.isNotBlank()) {
                                             append("\nFile: ${result.fileName}")
+                                        }
+                                        if (result.webPage) {
+                                            append("\nThis URL is a web page — Start will download it as a video.")
                                         }
                                     }
                                 } else {

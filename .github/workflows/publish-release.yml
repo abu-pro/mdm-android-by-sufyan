@@ -35,9 +35,9 @@ jobs:
           open(manifest["file"], "wb").write(data)
           print("reassembled", manifest["file"], len(data), "bytes, sha256 ok")
           EOF
-          sha256sum -c MDM-by-Sufyan-v1.0.0.apk.sha256
+          sha256sum -c MDM-by-Sufyan-v1.0.1.apk.sha256
 
-      - name: Upload APK to release v1.0.0
+      - name: Upload APK to release v1.0.1
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload v1.0.0 assets/MDM-by-Sufyan-v1.0.0.apk --clobber --repo "$GITHUB_REPOSITORY"
+        run: gh release upload v1.0.1 assets/MDM-by-Sufyan-v1.0.1.apk --clobber --repo "$GITHUB_REPOSITORY"

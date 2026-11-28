@@ -5,10 +5,7 @@ import android.util.Log
 import com.sufyan.mdmbridge.NativeBridge
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
+import java.io.File
 
 /**
  * Owns the single [DownloadManager] for the whole process, so the UI, the
@@ -34,6 +31,18 @@ class MdmApplication : Application() {
         // Video engine: unpack the embedded Python + yt-dlp and the ffmpeg
         // binary (youtube-dl-android). Failures here only disable the Video
         // add mode; the other engines are unaffected.
+        //
+        // INVARIANT (Fix Round 1): the yt-dlp that runs is always the one
+        // bundled with the library (0.18.1: yt-dlp 2025.11.12 on embedded
+        // Python 3.12 — a pair upstream ships together). The app must NEVER
+        // call updateYoutubeDL: v1.0.0 did, and the runtime update fetched
+        // a yt-dlp requiring Python 3.11+ while the old library embedded
+        // Python 3.8, bricking video downloads with an ImportError.
+        // The library only copies the bundled yt-dlp out of the APK when
+        // the extracted file is missing, so delete any previously extracted
+        // (possibly auto-updated) copy first — init then restores the
+        // bundled one. A 3 MB copy at startup; correctness is worth it.
+        deleteExtractedYtdlp()
         try {
             YoutubeDL.getInstance().init(this)
         } catch (t: Throwable) {
@@ -44,19 +53,29 @@ class MdmApplication : Application() {
         } catch (t: Throwable) {
             Log.e(TAG, "FFmpeg init failed", t)
         }
-        // Keep the bundled yt-dlp fresh: sites break old extractors often.
-        // Runtime-only (never at build time), best effort, off the main thread.
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            try {
-                val status = YoutubeDL.getInstance().updateYoutubeDL(this@MdmApplication)
-                Log.i(TAG, "yt-dlp update: $status")
-            } catch (t: Throwable) {
-                Log.w(TAG, "yt-dlp update failed (bundled version still usable)", t)
-            }
-        }
 
         Notifications.createChannels(this)
         downloadManager = DownloadManager(this)
+    }
+
+    /**
+     * Remove the extracted yt-dlp binary (library layout:
+     * `<base>/youtubedl-android/yt-dlp/yt-dlp`) so YoutubeDL.init re-copies
+     * the bundled one from the APK. Both historical base dirs are checked:
+     * noBackupFilesDir (current) and filesDir (older library versions).
+     */
+    private fun deleteExtractedYtdlp() {
+        val rel = "youtubedl-android/yt-dlp/yt-dlp"
+        for (base in listOf(noBackupFilesDir, filesDir)) {
+            try {
+                val f = File(base, rel)
+                if (f.exists() && f.delete()) {
+                    Log.i(TAG, "Removed extracted yt-dlp at ${f.absolutePath} (bundled copy will be restored)")
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "yt-dlp cleanup failed for $base", t)
+            }
+        }
     }
 
     private companion object {

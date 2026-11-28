@@ -25,8 +25,8 @@ android {
         applicationId = "com.sufyan.mdm"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.0.0"
+        versionCode = 6
+        versionName = "1.0.1"
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -93,6 +93,16 @@ dependencies {
     // Video downloads: embedded CPython + yt-dlp (library) and ffmpeg for
     // merging separate video/audio streams. arm64-v8a only via the
     // abiFilters above, which also strips the other ABIs from these AARs.
-    implementation("com.github.yausername.youtubedl-android:library:0.14.0")
-    implementation("com.github.yausername.youtubedl-android:ffmpeg:0.14.0")
+    // Fix Round 1: 0.18.1 comes from Maven Central and embeds Python 3.12
+    // with yt-dlp 2025.11.12 — the old JitPack 0.14.0 embedded Python 3.8,
+    // which current yt-dlp refuses to run on. The app never auto-updates
+    // yt-dlp at runtime (see MdmApplication), so the bundled pair is what
+    // runs, exactly as upstream shipped it.
+    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
+
+    // JVM unit tests (Fix Round 1): the snapshot-parsing contract test and
+    // the link-routing test. org.json on the JVM stands in for Android's.
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
