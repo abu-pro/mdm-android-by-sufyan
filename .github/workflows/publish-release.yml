@@ -1,0 +1,43 @@
+name: Publish release asset
+
+# The release APK is too large to upload through the Git Data API, so it is
+# stored on the `release-assets` branch as 8 MiB parts plus a MANIFEST.json.
+# This workflow (run manually) reassembles the parts, verifies the SHA-256,
+# and attaches the APK to the existing GitHub Release using the runner's
+# built-in token.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  upload-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out release assets
+        uses: actions/checkout@v4
+        with:
+          ref: release-assets
+          path: assets
+
+      - name: Reassemble and verify the APK
+        working-directory: assets
+        run: |
+          python3 - <<'EOF'
+          import hashlib, json
+          manifest = json.load(open("MANIFEST.json"))
+          data = b"".join(open(p, "rb").read() for p in manifest["parts"])
+          assert len(data) == manifest["size"], "size mismatch"
+          digest = hashlib.sha256(data).hexdigest()
+          assert digest == manifest["sha256"], "sha256 mismatch"
+          open(manifest["file"], "wb").write(data)
+          print("reassembled", manifest["file"], len(data), "bytes, sha256 ok")
+          EOF
+          sha256sum -c MDM-by-Sufyan-v1.0.0.apk.sha256
+
+      - name: Upload APK to release v1.0.0
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload v1.0.0 assets/MDM-by-Sufyan-v1.0.0.apk --clobber --repo "$GITHUB_REPOSITORY"
