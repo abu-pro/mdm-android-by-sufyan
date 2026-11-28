@@ -17,6 +17,19 @@ class MdmApplication : Application() {
     lateinit var downloadManager: DownloadManager
         private set
 
+    /**
+     * A link handed to the app from outside (share sheet / "Open with"):
+     * MainActivity drops it here, the downloads screen picks it up and
+     * opens the Add dialog prefilled (or offers the torrent for magnets).
+     */
+    val pendingLink = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+
+    fun consumePendingLink(): String? {
+        val value = pendingLink.value
+        pendingLink.value = null
+        return value
+    }
+
     override fun onCreate() {
         super.onCreate()
 

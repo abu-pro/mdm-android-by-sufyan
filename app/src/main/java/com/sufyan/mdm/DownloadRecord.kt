@@ -40,7 +40,7 @@ object DlKind {
  */
 data class DownloadRecord(
     val localId: String,
-    val url: String,
+    var url: String,               // var: "Update link" (J4) repoints a record at a fresh URL
     val headersJson: String = "",
     var destPath: String,
     var fileName: String,
@@ -60,5 +60,14 @@ data class DownloadRecord(
     var uploaded: Long = 0L,       // torrent bytes uploaded, live only
     var peersLive: Int = -1,       // torrent peers connected, -1 = unknown
     var peersSeen: Int = -1,       // torrent peers seen, -1 = unknown
-    var quality: String = ""       // video only: "360" / "720" / "best"
+    var quality: String = "",      // video only: "360" / "720" / "best"
+    // ---- Feature Round (v1.1.0) additions ----
+    var completedAt: Long = 0L,    // epoch ms when the download completed; 0 = not completed
+    var autoExtract: Boolean = false, // HTTP only: extract the archive when it completes
+    var extractedTo: String = "",  // folder the archive was extracted into ("" = not extracted)
+    var retryCount: Int = 0,       // auto-retry attempts already used for the current failure
+    var formatId: String = "",     // video only: exact yt-dlp format id; "" = quality-cap selector
+    var audioOnly: Boolean = false, // video only: extract audio instead of downloading video
+    var audioFormat: String = "",  // video audio-only: "mp3", or "" = original audio stream
+    var sourceUrl: String = ""     // debrid: the original host link when [url] is the unrestricted direct link
 )

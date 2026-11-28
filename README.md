@@ -28,6 +28,31 @@ arm64-v8a only, Android 8.0 (API 26) and above.
 - Per-download speed limits, a battery-optimisation exemption prompt, and
   a download history that survives restarts.
 
+### New in 1.1.0 (Feature Round)
+
+- **Capture links from anywhere** — share a link to MDM from any app, or
+  pick up the link on your clipboard; paste several links at once to add
+  them all.
+- **Queue & caps** — cap how many downloads run at once (the rest wait as
+  Queued) and set one total speed cap shared by all HTTP downloads.
+- **Wi-Fi only + scheduler** — downloads hold on metered connections and
+  resume on Wi-Fi; a daily scheduler can start everything waiting at a
+  set time (e.g. overnight).
+- **Link grabber** — give it a web page and tick which of its links to
+  download.
+- **Details screen** — full source, server, connections, dates, headers,
+  a live speed graph, and checksum verification (MD5/SHA-1/SHA-256/SHA-512).
+- **Categories, search, sort** for the downloads list.
+- **Auto-extract** finished zip / tar / tar.gz archives.
+- **Real-Debrid** — an account token in Settings unlocks supported file
+  hosts automatically.
+- **Advanced add fields** — Referer, User-Agent, Cookie and custom headers
+  per download; **update an expired link** on a paused/failed download and
+  keep its progress.
+- **Video choices** — pick the exact yt-dlp format, or download audio only
+  (original or MP3).
+- **Auto-retry** failed downloads with backoff (optional).
+
 ## Layout
 
 | Path | What it is |

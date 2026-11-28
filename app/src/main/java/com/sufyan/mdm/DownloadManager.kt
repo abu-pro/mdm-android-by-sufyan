@@ -1,6 +1,9 @@
 package com.sufyan.mdm
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Environment
 import com.sufyan.mdmbridge.NativeBridge
 import kotlinx.coroutines.CoroutineScope
@@ -45,6 +48,38 @@ class DownloadManager(private val appContext: Context) {
     private val generations = ConcurrentHashMap<String, Int>()
     private var pollJob: Job? = null
 
+    private val prefs by lazy {
+        appContext.getSharedPreferences(SettingsPrefs.NAME, Context.MODE_PRIVATE)
+    }
+
+    // ---- Feature Round: queue slots, network hold, speed history, caps ----
+
+    private val slotLock = Any()
+
+    /** localIds currently occupying a simultaneous-download slot. */
+    private val liveSlots = ConcurrentHashMap.newKeySet<String>()
+
+    /** localIds that asked to start but are waiting for a free slot (status QUEUED). */
+    private val waitingIds = ConcurrentHashMap.newKeySet<String>()
+
+    /** localIds paused by the Wi-Fi-only policy; auto-resumed when unmetered. */
+    private val networkHeld = ConcurrentHashMap.newKeySet<String>()
+
+    /** Recent speed samples (bytes/s) per record, for the details graph. */
+    private val speedHistory = ConcurrentHashMap<String, ArrayDeque<Long>>()
+
+    /** The global-cap share last applied per HTTP record (absent = own limit rules). */
+    private val appliedCaps = ConcurrentHashMap<String, Long>()
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = onNetworkChanged()
+        override fun onLost(network: Network) = onNetworkChanged()
+        override fun onCapabilitiesChanged(
+            network: Network,
+            caps: NetworkCapabilities
+        ) = onNetworkChanged()
+    }
+
     init {
         val loaded = store.load()
         for (r in loaded) {
@@ -56,6 +91,14 @@ class DownloadManager(private val appContext: Context) {
         }
         _records.value = loaded
         persist()
+        try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE)
+                as ConnectivityManager
+            cm.registerDefaultNetworkCallback(networkCallback)
+        } catch (e: Exception) {
+            // No callback: the Wi-Fi-only gate still reads live capabilities
+            // at every start; only the mid-download pause reaction is lost.
+        }
     }
 
     // ------------------------------------------------------------------ paths
@@ -66,6 +109,225 @@ class DownloadManager(private val appContext: Context) {
             ?: File(appContext.filesDir, "Downloads")
         if (!dir.exists()) dir.mkdirs()
         return dir
+    }
+
+    // ------------------------------------------------------- queue & policy
+
+    /**
+     * The gate every engine start passes through (Feature Round):
+     * Wi-Fi-only hold first, then the simultaneous-downloads cap. Returns
+     * true when the caller may start the engine now; otherwise the record
+     * has been parked (PAUSED = network-held, QUEUED = waiting for a slot)
+     * and will be started by [promoteWaiting] / the network watcher.
+     */
+    private fun passStartGate(record: DownloadRecord): Boolean {
+        if (networkBlocked()) {
+            networkHeld.add(record.localId)
+            if (record.status != DlStatus.PAUSED) {
+                record.status = DlStatus.PAUSED
+                emit()
+                persist()
+            }
+            return false
+        }
+        networkHeld.remove(record.localId)
+        if (!tryAcquireSlot(record)) {
+            waitingIds.add(record.localId)
+            record.status = DlStatus.QUEUED
+            emit()
+            persist()
+            return false
+        }
+        waitingIds.remove(record.localId)
+        return true
+    }
+
+    private fun tryAcquireSlot(record: DownloadRecord): Boolean {
+        val cap = prefs.getInt(SettingsPrefs.KEY_MAX_SIMULTANEOUS, 0)
+        synchronized(slotLock) {
+            if (record.localId in liveSlots) return true
+            if (cap <= 0 || liveSlots.size < cap) {
+                liveSlots.add(record.localId)
+                return true
+            }
+            return false
+        }
+    }
+
+    private fun releaseSlot(record: DownloadRecord) {
+        if (liveSlots.remove(record.localId)) {
+            appliedCaps.remove(record.localId)
+            promoteWaiting()
+        }
+    }
+
+    /** Start slot-waiting records (oldest first) while slots are free. */
+    fun promoteWaiting() {
+        val waiting = _records.value
+            .filter { it.localId in waitingIds && it.status == DlStatus.QUEUED }
+            .sortedBy { it.addedAt }
+        for (r in waiting) {
+            when (r.kind) {
+                DlKind.TORRENT -> startTorrentRecord(r)
+                DlKind.VIDEO -> startVideoRecord(r)
+                else -> startRecord(r)
+            }
+        }
+    }
+
+    /** Scheduler entry point: resume everything paused/failed and fill the queue. */
+    fun startAllWaiting() {
+        for (r in _records.value) {
+            if (r.status == DlStatus.PAUSED || r.status == DlStatus.FAILED) {
+                resume(r)
+            }
+        }
+        promoteWaiting()
+    }
+
+    /** Called when the UI returns to the foreground: settings may have changed. */
+    fun onAppForeground() {
+        refreshNetworkPolicy()
+        promoteWaiting()
+    }
+
+    // ------------------------------------------------------------- network
+
+    private fun wifiOnlyOn(): Boolean =
+        prefs.getBoolean(SettingsPrefs.KEY_WIFI_ONLY, false)
+
+    private fun unmeteredNow(): Boolean {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE)
+            as? ConnectivityManager ?: return true
+        val network = cm.activeNetwork ?: return true
+        val caps = cm.getNetworkCapabilities(network) ?: return true
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }
+
+    private fun networkBlocked(): Boolean = wifiOnlyOn() && !unmeteredNow()
+
+    private fun onNetworkChanged() {
+        if (!wifiOnlyOn()) return
+        if (unmeteredNow()) {
+            val held = networkHeld.toList()
+            networkHeld.clear()
+            for (id in held) {
+                _records.value.firstOrNull { it.localId == id }
+                    ?.takeIf { it.status == DlStatus.PAUSED }
+                    ?.let { resume(it) }
+            }
+        } else {
+            for (r in _records.value.filter { it.status in DlStatus.ACTIVE }) {
+                pauseInternal(r, byNetwork = true)
+            }
+        }
+    }
+
+    /** Re-apply the Wi-Fi-only policy (e.g. the toggle was just flipped). */
+    fun refreshNetworkPolicy() {
+        if (!wifiOnlyOn()) {
+            // Policy off: anything it held may run again.
+            val held = networkHeld.toList()
+            networkHeld.clear()
+            for (id in held) {
+                _records.value.firstOrNull { it.localId == id }
+                    ?.takeIf { it.status == DlStatus.PAUSED }
+                    ?.let { resume(it) }
+            }
+            return
+        }
+        onNetworkChanged()
+    }
+
+    // --------------------------------------------------------- global cap
+
+    private fun globalCapBytes(): Long =
+        prefs.getLong(SettingsPrefs.KEY_GLOBAL_CAP_KB, 0L) * 1024L
+
+    /**
+     * Distribute the Settings "total speed cap" across the running HTTP
+     * downloads (each gets an equal share, never above its own limit) and
+     * push changes through nativeSetSpeedLimit. Called once a second from
+     * the poll loop. Torrents have no per-torrent bridge limit call, so
+     * the cap covers HTTP (live) and video (at start) only.
+     */
+    private fun applyGlobalCap() {
+        val cap = globalCapBytes()
+        val httpActive = _records.value.filter {
+            it.kind == DlKind.HTTP && it.status in DlStatus.ACTIVE && it.nativeId > 0
+        }
+        if (cap <= 0L) {
+            for (r in httpActive) {
+                val prev = appliedCaps.remove(r.localId)
+                if (prev != null && prev != r.speedLimit) {
+                    val id = r.nativeId
+                    val own = r.speedLimit
+                    scope.launch { NativeBridge.nativeSetSpeedLimit(id, own) }
+                }
+            }
+            return
+        }
+        if (httpActive.isEmpty()) return
+        val share = (cap / httpActive.size).coerceAtLeast(1024L)
+        for (r in httpActive) {
+            val eff = if (r.speedLimit > 0) minOf(r.speedLimit, share) else share
+            if (appliedCaps[r.localId] != eff) {
+                appliedCaps[r.localId] = eff
+                val id = r.nativeId
+                scope.launch { NativeBridge.nativeSetSpeedLimit(id, eff) }
+            }
+        }
+    }
+
+    /** The rate a video download starts under: its own limit vs the global cap. */
+    private fun effectiveVideoLimit(record: DownloadRecord): Long {
+        val cap = globalCapBytes()
+        return when {
+            cap > 0 && record.speedLimit > 0 -> minOf(record.speedLimit, cap)
+            cap > 0 -> cap
+            else -> record.speedLimit
+        }
+    }
+
+    // ------------------------------------------------------- speed history
+
+    private fun sampleSpeed(record: DownloadRecord) {
+        val dq = speedHistory.getOrPut(record.localId) { ArrayDeque() }
+        synchronized(dq) {
+            dq.addLast(record.speed)
+            while (dq.size > MAX_SPEED_SAMPLES) dq.removeFirst()
+        }
+    }
+
+    /** Recent speed samples (bytes/s, oldest first) for the details graph. */
+    fun speedHistoryOf(localId: String): List<Long> =
+        speedHistory[localId]?.let { dq -> synchronized(dq) { dq.toList() } }
+            ?: emptyList()
+
+    // ---------------------------------------------------------- auto-retry
+
+    /**
+     * Schedule an automatic retry of a freshly failed download (Settings
+     * toggle): backoff 30 s, 1 min, 2 min, 4 min, 8 min, at most
+     * [MAX_AUTO_RETRIES] times. The retry fires only if the record is
+     * still failed with the same attempt count (a manual resume or remove
+     * in between cancels it silently).
+     */
+    private fun maybeScheduleRetry(record: DownloadRecord) {
+        if (!prefs.getBoolean(SettingsPrefs.KEY_AUTO_RETRY, false)) return
+        if (record.retryCount >= MAX_AUTO_RETRIES) return
+        record.retryCount += 1
+        persist()
+        val attempt = record.retryCount
+        val delayMs = minOf(30_000L * (1L shl (attempt - 1)), 480_000L)
+        scope.launch {
+            delay(delayMs)
+            val cur = _records.value.firstOrNull { it.localId == record.localId }
+                ?: return@launch
+            if (cur.status == DlStatus.FAILED && cur.retryCount == attempt) {
+                resume(cur, resetRetry = false)
+            }
+        }
     }
 
     // ------------------------------------------------------------------ probe
@@ -99,7 +361,10 @@ class DownloadManager(private val appContext: Context) {
         headersJson: String = "",
         speedLimit: Long = 0L,
         probedSize: Long = -1L,
-        connections: Int = 0
+        connections: Int = 0,
+        startPaused: Boolean = false,
+        autoExtract: Boolean = false,
+        sourceUrl: String = ""
     ) {
         val name = sanitizeFileName(requestedName.ifBlank { fileNameFromUrl(url) })
         val dest = uniqueDestFile(name)
@@ -112,11 +377,19 @@ class DownloadManager(private val appContext: Context) {
             status = DlStatus.QUEUED,
             size = probedSize,
             speedLimit = speedLimit,
-            connections = connections
+            connections = connections,
+            autoExtract = autoExtract,
+            sourceUrl = sourceUrl
         )
         _records.value = _records.value + record
         persist()
-        startRecord(record)
+        if (startPaused) {
+            record.status = DlStatus.PAUSED
+            emit()
+            persist()
+        } else {
+            startRecord(record)
+        }
     }
 
     /**
@@ -125,7 +398,7 @@ class DownloadManager(private val appContext: Context) {
      * keeps the source so the torrent can be re-registered after a restart;
      * its real name/folder arrive with the first snapshot.
      */
-    fun addTorrent(source: String, displayName: String) {
+    fun addTorrent(source: String, displayName: String, startPaused: Boolean = false) {
         val record = DownloadRecord(
             localId = UUID.randomUUID().toString(),
             url = source,
@@ -142,7 +415,13 @@ class DownloadManager(private val appContext: Context) {
         )
         _records.value = _records.value + record
         persist()
-        startTorrentRecord(record)
+        if (startPaused) {
+            record.status = DlStatus.PAUSED
+            emit()
+            persist()
+        } else {
+            startTorrentRecord(record)
+        }
     }
 
     /**
@@ -152,21 +431,38 @@ class DownloadManager(private val appContext: Context) {
      * yt-dlp's --limit-rate. The record's destPath is its private working
      * folder until completion replaces it with the finished file's path.
      */
-    fun addVideo(url: String, quality: String, speedLimit: Long = 0L) {
+    fun addVideo(
+        url: String,
+        quality: String,
+        speedLimit: Long = 0L,
+        formatId: String = "",
+        audioOnly: Boolean = false,
+        audioFormat: String = "",
+        startPaused: Boolean = false
+    ) {
         val localId = UUID.randomUUID().toString()
         val record = DownloadRecord(
             localId = localId,
             url = url,
             destPath = File(downloadDir(), "video-$localId").absolutePath,
-            fileName = "Video download",
+            fileName = if (audioOnly) "Audio download" else "Video download",
             status = DlStatus.QUEUED,
             speedLimit = speedLimit,
             kind = DlKind.VIDEO,
-            quality = quality
+            quality = quality,
+            formatId = formatId,
+            audioOnly = audioOnly,
+            audioFormat = audioFormat
         )
         _records.value = _records.value + record
         persist()
-        startVideoRecord(record)
+        if (startPaused) {
+            record.status = DlStatus.PAUSED
+            emit()
+            persist()
+        } else {
+            startVideoRecord(record)
+        }
     }
 
     /** A video record's working folder — deterministic from its localId. */
@@ -214,7 +510,15 @@ class DownloadManager(private val appContext: Context) {
      * is killed; partial files stay in the working folder and a later
      * resume re-runs yt-dlp into the same folder to continue them.
      */
-    fun pause(record: DownloadRecord) {
+    fun pause(record: DownloadRecord) = pauseInternal(record, byNetwork = false)
+
+    internal fun pauseInternal(record: DownloadRecord, byNetwork: Boolean) {
+        if (byNetwork) {
+            networkHeld.add(record.localId)
+        } else {
+            networkHeld.remove(record.localId)
+        }
+        waitingIds.remove(record.localId)
         bumpGeneration(record.localId)
         record.status = DlStatus.PAUSED
         record.speed = 0
@@ -222,6 +526,7 @@ class DownloadManager(private val appContext: Context) {
         record.activeConnections = -1
         emit()
         persist()
+        releaseSlot(record)
         if (record.kind == DlKind.VIDEO) {
             scope.launch { VideoEngine.destroy(record.localId) }
             return
@@ -246,15 +551,20 @@ class DownloadManager(private val appContext: Context) {
      * and otherwise re-register through startTorrentRecord (the session
      * itself persisted the torrent, so nothing starts over).
      */
-    fun resume(record: DownloadRecord) {
+    fun resume(record: DownloadRecord, resetRetry: Boolean = true) {
         if (record.status == DlStatus.COMPLETED) return
         record.error = null
+        if (resetRetry) record.retryCount = 0
+        record.completedAt = 0
         record.status = DlStatus.QUEUED
         emit()
         persist()
         if (record.kind == DlKind.TORRENT) {
             val id = record.nativeId
             if (id > 0) {
+                // The in-session resume bypasses startTorrentRecord, so it
+                // passes the same start gate here.
+                if (!passStartGate(record)) return
                 val gen = bumpGeneration(record.localId)
                 scope.launch {
                     val ok = try {
@@ -288,9 +598,13 @@ class DownloadManager(private val appContext: Context) {
 
     fun remove(record: DownloadRecord) {
         bumpGeneration(record.localId)
+        waitingIds.remove(record.localId)
+        networkHeld.remove(record.localId)
+        speedHistory.remove(record.localId)
         val id = record.nativeId
         _records.value = _records.value.filterNot { it.localId == record.localId }
         persist()
+        releaseSlot(record)
         scope.launch {
             if (record.kind == DlKind.VIDEO) {
                 // Kill yt-dlp if it is running and delete the whole
@@ -327,6 +641,44 @@ class DownloadManager(private val appContext: Context) {
         }
     }
 
+    /**
+     * Point a paused/failed download at a fresh link (comparison item J4 —
+     * file-host links expire constantly). The destination stays the same,
+     * so an HTTP download keeps its on-disk resume state: the engine
+     * verifies the new link serves the same file (ETag/date/size) before
+     * continuing, and refuses rather than mixing two files. A video
+     * download simply re-runs yt-dlp with the new address.
+     */
+    fun updateLink(record: DownloadRecord, newUrl: String) {
+        val url = newUrl.trim()
+        if (url.isEmpty() || url == record.url) return
+        if (record.status in DlStatus.ACTIVE) pause(record)
+        record.url = url
+        record.error = null
+        record.retryCount = 0
+        record.completedAt = 0
+        record.status = DlStatus.PAUSED
+        emit()
+        persist()
+    }
+
+    /** Re-emit + persist after an out-of-band record change (extraction, …). */
+    fun touch(record: DownloadRecord) {
+        emit()
+        persist()
+    }
+
+    /** Extract a completed archive now; records where it landed on success. */
+    suspend fun extractArchive(record: DownloadRecord): ArchiveExtractor.Result =
+        withContext(Dispatchers.IO) {
+            val result = ArchiveExtractor.extract(File(record.destPath))
+            if (result.ok && result.outDir != null) {
+                record.extractedTo = result.outDir.absolutePath
+                touch(record)
+            }
+            result
+        }
+
     fun setSpeedLimit(record: DownloadRecord, bytesPerSec: Long) {
         // The bridge exposes no per-torrent limit call in this phase; the UI
         // hides the action for torrents.
@@ -351,6 +703,7 @@ class DownloadManager(private val appContext: Context) {
     // ------------------------------------------------------------------ internals
 
     private fun startRecord(record: DownloadRecord) {
+        if (!passStartGate(record)) return
         val gen = bumpGeneration(record.localId)
         scope.launch {
             val id = try {
@@ -365,12 +718,14 @@ class DownloadManager(private val appContext: Context) {
                 -1L
             }
             if (id <= 0L) {
+                releaseSlot(record)
                 if (isCurrent(record, gen)) {
                     record.status = DlStatus.FAILED
                     record.error = lastErrorSafe()
                     record.speed = 0
                     emit()
                     persist()
+                    maybeScheduleRetry(record)
                 }
                 return@launch
             }
@@ -396,6 +751,7 @@ class DownloadManager(private val appContext: Context) {
      * completion is observed through snapshot polling instead.
      */
     private fun startTorrentRecord(record: DownloadRecord) {
+        if (!passStartGate(record)) return
         val gen = bumpGeneration(record.localId)
         if (record.status in DlStatus.ACTIVE) {
             record.status = DlStatus.PROBING
@@ -425,6 +781,8 @@ class DownloadManager(private val appContext: Context) {
                 record.speed = 0
                 emit()
                 persist()
+                releaseSlot(record)
+                maybeScheduleRetry(record)
                 return@launch
             }
             record.nativeId = id
@@ -447,6 +805,7 @@ class DownloadManager(private val appContext: Context) {
      * Export action and completion notification work unchanged.
      */
     private fun startVideoRecord(record: DownloadRecord) {
+        if (!passStartGate(record)) return
         val gen = bumpGeneration(record.localId)
         val folder = videoFolder(record)
         if (record.status in DlStatus.ACTIVE) {
@@ -463,7 +822,10 @@ class DownloadManager(private val appContext: Context) {
                 url = record.url,
                 folder = folder,
                 quality = record.quality.ifBlank { "720" },
-                speedLimit = record.speedLimit
+                speedLimit = effectiveVideoLimit(record),
+                formatId = record.formatId,
+                audioOnly = record.audioOnly,
+                audioFormat = record.audioFormat
             ) { progress ->
                 if (isCurrent(record, gen) && record.status in DlStatus.ACTIVE) {
                     val now = System.currentTimeMillis()
@@ -477,6 +839,7 @@ class DownloadManager(private val appContext: Context) {
                         }
                         lastBytes = progress.downloadedBytes
                         lastSpeedMs = now
+                        sampleSpeed(record)
                     }
                     record.downloaded = progress.downloadedBytes
                     if (progress.totalBytes > 0) record.size = progress.totalBytes
@@ -495,18 +858,29 @@ class DownloadManager(private val appContext: Context) {
             if (record.status == DlStatus.PAUSED) return@launch
             if (outcome.ok) {
                 val finalFile = VideoEngine.findFinalFile(folder)
+                val wantedExtensions = if (record.audioOnly) {
+                    LinkRouting.AUDIO_FILE_EXTENSIONS
+                } else {
+                    LinkRouting.VIDEO_FILE_EXTENSIONS
+                }
                 if (finalFile == null) {
                     record.status = DlStatus.FAILED
                     record.error = "yt-dlp finished but no output file was found"
                 } else if (
-                    LinkRouting.extensionOf(finalFile.name) in LinkRouting.VIDEO_FILE_EXTENSIONS
+                    LinkRouting.extensionOf(finalFile.name) in wantedExtensions
                 ) {
                     record.destPath = finalFile.absolutePath
                     record.fileName = finalFile.name
                     record.size = finalFile.length()
                     record.downloaded = finalFile.length()
                     record.status = DlStatus.COMPLETED
+                    record.completedAt = System.currentTimeMillis()
                     record.error = null
+                } else if (record.audioOnly) {
+                    val ext = LinkRouting.extensionOf(finalFile.name)
+                    record.status = DlStatus.FAILED
+                    record.error =
+                        "yt-dlp finished, but the result (.$ext) is not an audio file."
                 } else {
                     // Fix Round 1: yt-dlp "succeeded" but produced no video
                     // (an audio-only page, a thumbnail, …). That is a
@@ -529,6 +903,8 @@ class DownloadManager(private val appContext: Context) {
             record.speed = 0
             emit()
             persist()
+            releaseSlot(record)
+            if (record.status == DlStatus.FAILED) maybeScheduleRetry(record)
         }
     }
 
@@ -550,6 +926,7 @@ class DownloadManager(private val appContext: Context) {
         if (!isCurrent(record, gen)) return
         // If the user paused meanwhile, the outcome belongs to the pause, not a failure.
         if (record.status == DlStatus.PAUSED) return
+        var permanentFailure = false
         try {
             val json = JSONObject(outcomeJson)
             if (json.optBoolean("ok") && json.optString("status") == "done") {
@@ -563,9 +940,11 @@ class DownloadManager(private val appContext: Context) {
                         "Video pages are downloaded as videos automatically — " +
                         "paste the link again and it will be routed to the video engine."
                     record.downloaded = 0
+                    permanentFailure = true
                     deleteDownloadFiles(record.destPath)
                 } else {
                     record.status = DlStatus.COMPLETED
+                    record.completedAt = System.currentTimeMillis()
                     val sz = if (json.isNull("size")) -1L else json.optLong("size", -1L)
                     if (sz >= 0) {
                         record.size = sz
@@ -584,6 +963,10 @@ class DownloadManager(private val appContext: Context) {
         record.speed = 0
         emit()
         persist()
+        releaseSlot(record)
+        if (record.status == DlStatus.FAILED && !permanentFailure) {
+            maybeScheduleRetry(record)
+        }
     }
 
     private fun ensurePolling() {
@@ -597,7 +980,9 @@ class DownloadManager(private val appContext: Context) {
                 var changed = false
                 for (rec in active) {
                     if (pollSnapshot(rec)) changed = true
+                    if (rec.status in DlStatus.ACTIVE) sampleSpeed(rec)
                 }
+                applyGlobalCap()
                 if (changed) emit()
                 delay(1000)
             }
@@ -666,10 +1051,15 @@ class DownloadManager(private val appContext: Context) {
             if (mapped == DlStatus.FAILED) {
                 record.error = json.optString("error", "").ifEmpty { record.error }
             }
+            if (mapped == DlStatus.COMPLETED && record.completedAt == 0L) {
+                record.completedAt = System.currentTimeMillis()
+            }
             if (mapped in listOf(DlStatus.COMPLETED, DlStatus.FAILED, DlStatus.PAUSED)) {
                 record.speed = 0
                 record.activeConnections = -1
                 persist()
+                releaseSlot(record)
+                if (mapped == DlStatus.FAILED) maybeScheduleRetry(record)
             }
             changed = true
         }
@@ -745,10 +1135,15 @@ class DownloadManager(private val appContext: Context) {
                     json.optString("error", "").ifEmpty { record.error }
                 }
             }
+            if (mapped == DlStatus.COMPLETED && record.completedAt == 0L) {
+                record.completedAt = System.currentTimeMillis()
+            }
             if (mapped in listOf(DlStatus.COMPLETED, DlStatus.FAILED, DlStatus.PAUSED)) {
                 record.speed = 0
                 record.upSpeed = 0
                 persist()
+                releaseSlot(record)
+                if (mapped == DlStatus.FAILED) maybeScheduleRetry(record)
             }
             changed = true
         }
@@ -840,6 +1235,9 @@ class DownloadManager(private val appContext: Context) {
     }
 
     companion object {
+        private const val MAX_SPEED_SAMPLES = 90
+        private const val MAX_AUTO_RETRIES = 5
+
         fun sanitizeFileName(raw: String): String {
             var name = raw.trim().substringAfterLast('/').substringAfterLast('\\')
             name = name.substringBefore('?').substringBefore('#')

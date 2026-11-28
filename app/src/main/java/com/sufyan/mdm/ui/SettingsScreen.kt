@@ -20,16 +20,21 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.sufyan.mdm.BatteryOptimization
+import com.sufyan.mdm.Debrid
+import com.sufyan.mdm.Scheduler
 import com.sufyan.mdm.SettingsPrefs
+import kotlinx.coroutines.launch
 
 @Composable
 fun SettingsScreen() {
@@ -95,6 +100,65 @@ fun SettingsScreen() {
         }
         if (savedNote.isNotEmpty()) {
             Text(savedNote, style = MaterialTheme.typography.bodySmall)
+        }
+
+        HorizontalDivider()
+
+        Text("Simultaneous downloads", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "How many downloads run at once. Extra downloads wait in the " +
+                "list as Queued and start as slots free up.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        var maxSimultaneous by remember {
+            mutableStateOf(prefs.getInt(SettingsPrefs.KEY_MAX_SIMULTANEOUS, 0))
+        }
+        OptionSelector(
+            options = listOf(
+                0 to "Unlimited",
+                1 to "1", 2 to "2", 3 to "3", 4 to "4", 6 to "6", 8 to "8"
+            ),
+            selected = maxSimultaneous,
+            onSelect = { value ->
+                maxSimultaneous = value
+                prefs.edit()
+                    .putInt(SettingsPrefs.KEY_MAX_SIMULTANEOUS, value)
+                    .apply()
+            }
+        )
+
+        HorizontalDivider()
+
+        Text("Total speed cap", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "One ceiling shared by all HTTP downloads together (split " +
+                "evenly between them). Video downloads take it at start; " +
+                "torrents are not covered. Per-download limits still apply " +
+                "underneath it.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        var capText by remember {
+            val stored = prefs.getLong(SettingsPrefs.KEY_GLOBAL_CAP_KB, 0L)
+            mutableStateOf(if (stored > 0) stored.toString() else "")
+        }
+        OutlinedTextField(
+            value = capText,
+            onValueChange = { capText = it.filter { c -> c.isDigit() } },
+            label = { Text("Total KB/s (blank or 0 = no cap)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Button(
+            onClick = {
+                prefs.edit()
+                    .putLong(SettingsPrefs.KEY_GLOBAL_CAP_KB, capText.toLongOrNull() ?: 0L)
+                    .apply()
+                savedNote = "Saved."
+            }
+        ) {
+            Text("Save cap")
         }
 
         HorizontalDivider()
@@ -187,6 +251,199 @@ fun SettingsScreen() {
                 prefs.edit().putBoolean(SettingsPrefs.KEY_AUTO_EXPORT, it).apply()
             }
         )
+        var wifiOnly by remember {
+            mutableStateOf(prefs.getBoolean(SettingsPrefs.KEY_WIFI_ONLY, false))
+        }
+        ToggleRow(
+            title = "Wi-Fi only",
+            subtitle = "Hold downloads while the connection is metered (mobile " +
+                "data). Running downloads pause and resume by themselves " +
+                "when an unmetered connection returns.",
+            checked = wifiOnly,
+            onCheckedChange = {
+                wifiOnly = it
+                prefs.edit().putBoolean(SettingsPrefs.KEY_WIFI_ONLY, it).apply()
+            }
+        )
+        var autoRetry by remember {
+            mutableStateOf(prefs.getBoolean(SettingsPrefs.KEY_AUTO_RETRY, false))
+        }
+        ToggleRow(
+            title = "Auto-retry failed downloads",
+            subtitle = "Retry a failed download automatically with growing " +
+                "pauses (30 s up to 8 min, at most 5 times).",
+            checked = autoRetry,
+            onCheckedChange = {
+                autoRetry = it
+                prefs.edit().putBoolean(SettingsPrefs.KEY_AUTO_RETRY, it).apply()
+            }
+        )
+        var autoExtractAll by remember {
+            mutableStateOf(prefs.getBoolean(SettingsPrefs.KEY_AUTO_EXTRACT_ALL, false))
+        }
+        ToggleRow(
+            title = "Auto-extract archives",
+            subtitle = "Extract every finished zip / tar / tar.gz download " +
+                "into a folder beside it. (Per-download choice exists too.)",
+            checked = autoExtractAll,
+            onCheckedChange = {
+                autoExtractAll = it
+                prefs.edit().putBoolean(SettingsPrefs.KEY_AUTO_EXTRACT_ALL, it).apply()
+            }
+        )
+
+        HorizontalDivider()
+
+        Text("Scheduler", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Start everything waiting or paused at a set time every day — " +
+                "the overnight-downloads preset. The start can land a few " +
+                "minutes late while the phone dozes.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        var scheduleOn by remember {
+            mutableStateOf(prefs.getBoolean(SettingsPrefs.KEY_SCHEDULE_ENABLED, false))
+        }
+        ToggleRow(
+            title = "Start downloads at a set time",
+            subtitle = "Daily, at the time below.",
+            checked = scheduleOn,
+            onCheckedChange = {
+                scheduleOn = it
+                prefs.edit().putBoolean(SettingsPrefs.KEY_SCHEDULE_ENABLED, it).apply()
+                Scheduler.arm(context)
+            }
+        )
+        if (scheduleOn) {
+            var schedHour by remember {
+                mutableStateOf(prefs.getInt(SettingsPrefs.KEY_SCHEDULE_HOUR, 2))
+            }
+            var schedMinute by remember {
+                mutableStateOf(prefs.getInt(SettingsPrefs.KEY_SCHEDULE_MINUTE, 0))
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Text("Hour", style = MaterialTheme.typography.bodySmall)
+                    OptionSelector(
+                        options = (0..23).map { h -> h to String.format("%02d", h) },
+                        selected = schedHour,
+                        onSelect = { value ->
+                            schedHour = value
+                            prefs.edit()
+                                .putInt(SettingsPrefs.KEY_SCHEDULE_HOUR, value)
+                                .apply()
+                            Scheduler.arm(context)
+                        }
+                    )
+                }
+                Column(Modifier.weight(1f)) {
+                    Text("Minute", style = MaterialTheme.typography.bodySmall)
+                    OptionSelector(
+                        options = listOf(0, 15, 30, 45).map { m ->
+                            m to String.format("%02d", m)
+                        },
+                        selected = schedMinute,
+                        onSelect = { value ->
+                            schedMinute = value
+                            prefs.edit()
+                                .putInt(SettingsPrefs.KEY_SCHEDULE_MINUTE, value)
+                                .apply()
+                            Scheduler.arm(context)
+                        }
+                    )
+                }
+            }
+        }
+
+        HorizontalDivider()
+
+        Text("Real-Debrid", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "With an API token from your Real-Debrid account, links from " +
+                "file hosts it supports (Rapidgator, Nitroflare, 1fichier, …) " +
+                "are unlocked automatically and downloaded directly. The " +
+                "token is stored only on this phone and sent only to " +
+                "Real-Debrid.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        val settingsScope = rememberCoroutineScope()
+        var debridToken by remember {
+            mutableStateOf(prefs.getString(SettingsPrefs.KEY_DEBRID_TOKEN, "") ?: "")
+        }
+        var debridNote by remember { mutableStateOf("") }
+        OutlinedTextField(
+            value = debridToken,
+            onValueChange = { debridToken = it.trim(); debridNote = "" },
+            label = { Text("API token (blank = off)") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(
+                onClick = {
+                    prefs.edit()
+                        .putString(SettingsPrefs.KEY_DEBRID_TOKEN, debridToken)
+                        .apply()
+                    debridNote = "Saved."
+                }
+            ) {
+                Text("Save token")
+            }
+            Button(
+                enabled = debridToken.isNotBlank(),
+                onClick = {
+                    debridNote = "Checking…"
+                    val token = debridToken
+                    settingsScope.launch {
+                        val account = Debrid.user(token)
+                        debridNote = if (account.ok) {
+                            "Connected: ${account.username}" +
+                                if (account.premium) " (premium)" else " (free account)"
+                        } else {
+                            account.error
+                        }
+                    }
+                }
+            ) {
+                Text("Test")
+            }
+        }
+        if (debridNote.isNotEmpty()) {
+            Text(debridNote, style = MaterialTheme.typography.bodySmall)
+        }
+
+        HorizontalDivider()
+
+        Text("Default User-Agent", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Sent with new downloads that don't set their own (some hosts " +
+                "only serve particular browsers). Blank = the engine's own.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        var defaultUa by remember {
+            mutableStateOf(prefs.getString(SettingsPrefs.KEY_DEFAULT_UA, "") ?: "")
+        }
+        OutlinedTextField(
+            value = defaultUa,
+            onValueChange = { defaultUa = it },
+            label = { Text("User-Agent (optional)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Button(
+            onClick = {
+                prefs.edit()
+                    .putString(SettingsPrefs.KEY_DEFAULT_UA, defaultUa.trim())
+                    .apply()
+                savedNote = "Saved."
+            }
+        ) {
+            Text("Save")
+        }
 
         HorizontalDivider()
 
@@ -196,7 +453,7 @@ fun SettingsScreen() {
         InfoRow("Download engine", "mdm-engine (Rust), via JNI bridge")
         InfoRow("Torrent engine", "mdm-torrent (librqbit), via JNI bridge")
         InfoRow("Video engine", "yt-dlp + ffmpeg (youtube-dl-android)")
-        InfoRow("App version", "1.0.1")
+        InfoRow("App version", "1.1.0")
     }
 }
 

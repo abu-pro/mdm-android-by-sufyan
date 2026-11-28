@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Paths the FileProvider may share (Open / Share a downloaded file):
+     the app-specific external Downloads dir where downloads live. -->
+<paths>
+    <external-files-path name="downloads" path="Download/" />
+    <files-path name="internal" path="." />
+</paths>

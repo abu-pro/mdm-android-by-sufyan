@@ -30,6 +30,24 @@ object VideoEngine {
 
     data class Outcome(val ok: Boolean, val error: String = "")
 
+    /** One downloadable format of a video page, from yt-dlp's format list. */
+    data class VideoFormat(
+        val id: String,
+        val ext: String,
+        val height: Int,          // 0 = audio-only or unknown
+        val hasVideo: Boolean,
+        val hasAudio: Boolean,
+        val size: Long,           // bytes, -1 = unknown (estimate included)
+        val note: String          // e.g. "1080p60 HDR" / codec summary
+    )
+
+    data class FormatList(
+        val ok: Boolean,
+        val title: String = "",
+        val formats: List<VideoFormat> = emptyList(),
+        val error: String = ""
+    )
+
     /**
      * yt-dlp -f selector for a Settings quality value. Best video+audio up
      * to the height cap (merged by ffmpeg), falling back to a single-file
@@ -39,6 +57,82 @@ object VideoEngine {
         "360" -> "bv*[height<=360]+ba/b[height<=360]/bv*+ba/b"
         "best" -> "bv*+ba/b"
         else -> "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b" // "720" + default
+    }
+
+    /**
+     * The selector for one download: an exact format id the user picked
+     * (plus the best audio to merge, when the format itself is silent), an
+     * audio-only extraction, or the quality-cap selector.
+     */
+    fun selectorFor(formatId: String, audioOnly: Boolean, quality: String): String = when {
+        audioOnly -> "ba/b"
+        formatId.isNotBlank() -> "$formatId+ba/$formatId/b"
+        else -> formatSelector(quality)
+    }
+
+    /**
+     * List a page's formats without downloading (yt-dlp --dump-single-json).
+     * BLOCKS on yt-dlp startup — background thread only.
+     */
+    fun fetchFormats(url: String): FormatList {
+        val request = YoutubeDLRequest(url)
+        request.addOption("--no-playlist")
+        request.addOption("--dump-single-json")
+        return try {
+            val response = YoutubeDL.getInstance().execute(request, null)
+            if (response.exitCode != 0 || response.out.isBlank()) {
+                FormatList(false, error = "yt-dlp could not read that page (exit ${response.exitCode})")
+            } else {
+                parseFormats(response.out)
+            }
+        } catch (e: Exception) {
+            FormatList(false, error = e.message ?: "yt-dlp failed")
+        }
+    }
+
+    internal fun parseFormats(jsonText: String): FormatList {
+        return try {
+            val root = org.json.JSONObject(jsonText)
+            val formats = ArrayList<VideoFormat>()
+            val arr = root.optJSONArray("formats")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val f = arr.getJSONObject(i)
+                    val vcodec = f.optString("vcodec", "none")
+                    val acodec = f.optString("acodec", "none")
+                    val size = when {
+                        !f.isNull("filesize") -> f.optLong("filesize", -1L)
+                        !f.isNull("filesize_approx") -> f.optLong("filesize_approx", -1L)
+                        else -> -1L
+                    }
+                    formats.add(
+                        VideoFormat(
+                            id = f.optString("format_id", ""),
+                            ext = f.optString("ext", ""),
+                            height = f.optInt("height", 0),
+                            hasVideo = vcodec.isNotEmpty() && vcodec != "none",
+                            hasAudio = acodec.isNotEmpty() && acodec != "none",
+                            size = size,
+                            note = f.optString("format_note", "")
+                        )
+                    )
+                }
+            }
+            // Best first: video by height desc, then combined, then audio.
+            formats.sortWith(
+                compareByDescending<VideoFormat> { it.hasVideo }
+                    .thenByDescending { it.height }
+                    .thenByDescending { it.size }
+            )
+            FormatList(
+                ok = formats.isNotEmpty(),
+                title = root.optString("title", ""),
+                formats = formats,
+                error = if (formats.isEmpty()) "No formats found on that page" else ""
+            )
+        } catch (e: Exception) {
+            FormatList(false, error = "Could not parse yt-dlp's answer")
+        }
     }
 
     /** Kill the yt-dlp process started under [processId], if still running. */
@@ -62,12 +156,24 @@ object VideoEngine {
         folder: File,
         quality: String,
         speedLimit: Long,
+        formatId: String = "",
+        audioOnly: Boolean = false,
+        audioFormat: String = "",
         onProgress: (Progress) -> Unit
     ): Outcome {
         if (!folder.exists()) folder.mkdirs()
         val request = YoutubeDLRequest(url)
         request.addOption("--no-playlist")
-        request.addOption("-f", formatSelector(quality))
+        request.addOption("-f", selectorFor(formatId, audioOnly, quality))
+        if (audioOnly) {
+            // Keep the original stream, or convert to MP3 with the bundled
+            // ffmpeg when the user picked MP3.
+            request.addOption("--extract-audio")
+            if (audioFormat == "mp3") {
+                request.addOption("--audio-format", "mp3")
+                request.addOption("--audio-quality", "0")
+            }
+        }
         request.addOption("-o", File(folder, "%(title)s.%(ext)s").absolutePath)
         if (speedLimit > 0) request.addOption("--limit-rate", speedLimit)
         return try {

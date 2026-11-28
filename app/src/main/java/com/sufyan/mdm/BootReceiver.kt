@@ -14,6 +14,8 @@ class BootReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        // The daily scheduler alarm does not survive a reboot: re-arm it.
+        Scheduler.arm(context)
         val app = context.applicationContext as? MdmApplication ?: return
         val manager = app.downloadManager
         if (!manager.hasUnfinished()) return

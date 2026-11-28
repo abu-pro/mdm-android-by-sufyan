@@ -35,6 +35,7 @@ private enum class Screen { Downloads, Settings, About }
 @Composable
 fun AppRoot(manager: DownloadManager) {
     var screen by remember { mutableStateOf(Screen.Downloads) }
+    var detailsId by remember { mutableStateOf<String?>(null) }
 
     // Android 13+: progress/completion notifications need a runtime grant.
     val context = LocalContext.current
@@ -49,6 +50,16 @@ fun AppRoot(manager: DownloadManager) {
         ) {
             notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+    }
+
+    // A download's details replace the whole shell while open.
+    detailsId?.let { id ->
+        DetailsScreen(
+            manager = manager,
+            localId = id,
+            onBack = { detailsId = null }
+        )
+        return
     }
 
     Scaffold(
@@ -90,7 +101,10 @@ fun AppRoot(manager: DownloadManager) {
     ) { padding ->
         Box(Modifier.padding(padding)) {
             when (screen) {
-                Screen.Downloads -> DownloadsScreen(manager)
+                Screen.Downloads -> DownloadsScreen(
+                    manager = manager,
+                    onOpenDetails = { detailsId = it.localId }
+                )
                 Screen.Settings -> SettingsScreen()
                 Screen.About -> AboutScreen()
             }

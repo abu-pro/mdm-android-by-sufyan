@@ -133,6 +133,19 @@ class DownloadService : Service() {
                 Log.i(TAG, "Auto-export ${record.fileName}: ${result.message}")
             }
         }
+
+        // Feature Round: auto-extract a finished archive (per-download
+        // choice, or the Settings-wide toggle).
+        if (record.kind == DlKind.HTTP &&
+            (record.autoExtract || prefs.getBoolean(SettingsPrefs.KEY_AUTO_EXTRACT_ALL, false)) &&
+            ArchiveExtractor.isSupportedArchive(record.fileName)
+        ) {
+            val manager = (application as MdmApplication).downloadManager
+            serviceScope.launch {
+                val result = manager.extractArchive(record)
+                Log.i(TAG, "Auto-extract ${record.fileName}: ${result.message}")
+            }
+        }
     }
 
     private fun goForeground(notification: Notification) {

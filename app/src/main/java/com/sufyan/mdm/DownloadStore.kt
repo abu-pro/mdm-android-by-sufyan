@@ -29,6 +29,14 @@ class DownloadStore(context: Context) {
                     kind = o.optString("kind", DlKind.HTTP),
                     connections = o.optInt("connections", 0),
                     quality = o.optString("quality", ""),
+                    completedAt = o.optLong("completedAt", 0L),
+                    autoExtract = o.optBoolean("autoExtract", false),
+                    extractedTo = o.optString("extractedTo", ""),
+                    retryCount = o.optInt("retryCount", 0),
+                    formatId = o.optString("formatId", ""),
+                    audioOnly = o.optBoolean("audioOnly", false),
+                    audioFormat = o.optString("audioFormat", ""),
+                    sourceUrl = o.optString("sourceUrl", ""),
                     error = o.optString("error", "").ifEmpty { null },
                     addedAt = o.optLong("addedAt", System.currentTimeMillis())
                     // nativeId intentionally not persisted: ids are per-process.
@@ -56,6 +64,14 @@ class DownloadStore(context: Context) {
                     .put("kind", r.kind)
                     .put("connections", r.connections)
                     .put("quality", r.quality)
+                    .put("completedAt", r.completedAt)
+                    .put("autoExtract", r.autoExtract)
+                    .put("extractedTo", r.extractedTo)
+                    .put("retryCount", r.retryCount)
+                    .put("formatId", r.formatId)
+                    .put("audioOnly", r.audioOnly)
+                    .put("audioFormat", r.audioFormat)
+                    .put("sourceUrl", r.sourceUrl)
                     .put("error", r.error ?: "")
                     .put("addedAt", r.addedAt)
             )
