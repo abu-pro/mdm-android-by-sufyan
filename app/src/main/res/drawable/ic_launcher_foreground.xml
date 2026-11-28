@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Gold download arrow into a tray, centred in the adaptive-icon safe zone -->
+    <path
+        android:fillColor="#D4AF37"
+        android:pathData="M54,26 L54,58 L44,48 L38,54 L54,72 L70,54 L64,48 L64,58 Z" />
+    <path
+        android:fillColor="#D4AF37"
+        android:pathData="M34,76 L74,76 L74,84 L34,84 Z" />
+</vector>

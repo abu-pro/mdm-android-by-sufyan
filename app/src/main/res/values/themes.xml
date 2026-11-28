@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Mdm" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/mdm_background</item>
+        <item name="android:statusBarColor">@color/mdm_background</item>
+        <item name="android:navigationBarColor">@color/mdm_background</item>
+    </style>
+</resources>

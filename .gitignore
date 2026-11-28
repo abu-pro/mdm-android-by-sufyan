@@ -1,0 +1,15 @@
+# Rust build output
+target/
+
+# Gradle / Android build output
+build/
+.gradle/
+local.properties
+
+# Signing material — never commit a keystore
+*.jks
+keystore.properties
+
+# Upstream checkout (a git submodule in this repo; ignored so a stray
+# plain clone in its place is never committed by accident)
+upstream/

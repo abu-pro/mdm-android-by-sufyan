@@ -1,0 +1,66 @@
+# mdm-bridge — JNI bridge between the Kotlin Android app and the mdm-engine.
+#
+# This crate deliberately lives OUTSIDE the upstream Mister Download Manager
+# workspace: the workspace denies `unsafe_code`, and JNI is inherently unsafe.
+# It depends on `mdm-engine` by path with `default-features = false` (no
+# `browser-connection` / wreq / BoringSSL), exactly as upstream's own workspace
+# consumes it.
+#
+# GPL-3.0-or-later, as part of the Mister Download Manager Android port:
+# based on Mister Download Manager by Ahmed Nefzaoui (GPL-3.0);
+# Android port by Sufyan.
+
+[package]
+name = "mdm-bridge"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "JNI bridge: Kotlin Android UI <-> mdm-engine (Mister Download Manager Android port)"
+
+[lib]
+name = "mdm_bridge"
+crate-type = ["cdylib"]
+
+[dependencies]
+mdm-engine = { path = "../upstream/crates/engine", default-features = false }
+# jni 0.22 — the same jni version rustls-platform-verifier 0.7 uses on Android,
+# so the bridge and the TLS verifier share one jni crate and one JavaVM view.
+jni = "0.22"
+tokio = { version = "1", features = ["full"] }
+# The engine's Request.headers is reqwest::header::HeaderMap, which is the
+# http crate's HeaderMap re-exported; building it here needs the http crate.
+http = "1"
+url = "2"
+serde_json = "1"
+# Direct dependency so the bridge can hand the app Context to the Android
+# platform verifier (nativeInitTls). Unifies with the engine's 0.7.1.
+rustls-platform-verifier = "0.7.1"
+# Phase 4a: torrent support via upstream's own torrent crate (librqbit).
+mdm-torrent = { path = "../upstream/crates/torrent" }
+
+# Upstream's workspace patches librqbit to the author's fork (per-torrent rate
+# limits that change while running, peer_filter, configure_http_client, …) —
+# mdm-torrent uses those APIs, so the same patches must be repeated here:
+# [patch] only ever applies from the build's root workspace, and this crate
+# builds outside upstream's. Same commits as upstream's root Cargo.toml.
+[patch.crates-io]
+librqbit = { git = "https://github.com/anefzaoui/rqbit.git", rev = "ee59e8ae532d12580dba8b84670c8a23fa818c23" }
+librqbit-bencode = { git = "https://github.com/anefzaoui/rqbit.git", rev = "ee59e8ae532d12580dba8b84670c8a23fa818c23" }
+librqbit-buffers = { git = "https://github.com/anefzaoui/rqbit.git", rev = "ee59e8ae532d12580dba8b84670c8a23fa818c23" }
+librqbit-clone-to-owned = { git = "https://github.com/anefzaoui/rqbit.git", rev = "ee59e8ae532d12580dba8b84670c8a23fa818c23" }
+librqbit-core = { git = "https://github.com/anefzaoui/rqbit.git", rev = "ee59e8ae532d12580dba8b84670c8a23fa818c23" }
+librqbit-dht = { git = "https://github.com/anefzaoui/rqbit.git", rev = "ee59e8ae532d12580dba8b84670c8a23fa818c23" }
+librqbit-lsd = { git = "https://github.com/anefzaoui/rqbit.git", rev = "ee59e8ae532d12580dba8b84670c8a23fa818c23" }
+librqbit-peer-protocol = { git = "https://github.com/anefzaoui/rqbit.git", rev = "ee59e8ae532d12580dba8b84670c8a23fa818c23" }
+librqbit-sha1-wrapper = { git = "https://github.com/anefzaoui/rqbit.git", rev = "ee59e8ae532d12580dba8b84670c8a23fa818c23" }
+librqbit-tracker-comms = { git = "https://github.com/anefzaoui/rqbit.git", rev = "ee59e8ae532d12580dba8b84670c8a23fa818c23" }
+librqbit-upnp = { git = "https://github.com/anefzaoui/rqbit.git", rev = "ee59e8ae532d12580dba8b84670c8a23fa818c23" }
+librqbit-utp = { git = "https://github.com/ikatson/librqbit-utp.git", rev = "06e1c53c8df6edb2830d6aab64a6d4bed8479908" }
+
+[profile.release]
+# A phone-facing .so: keep it lean. Panic stays "unwind" (the default) on
+# purpose: jni 0.22's EnvUnowned::with_env wraps every native method in
+# catch_unwind, so a Rust panic is caught and resolved at the boundary and
+# never unwinds into the JVM.
+strip = true
