@@ -3,8 +3,9 @@ name: Publish release asset
 # The release APK is too large to upload through the Git Data API, so it is
 # stored on the `release-assets` branch as 8 MiB parts plus a MANIFEST.json.
 # This workflow (run manually) reassembles the parts, verifies the SHA-256,
-# and attaches the APK to the existing GitHub Release using the runner's
-# built-in token.
+# and attaches the APK to the matching GitHub Release — the tag is derived
+# from the APK file name in MANIFEST.json (MDM-by-Sufyan-<tag>.apk), so the
+# same workflow serves every release.
 
 on:
   workflow_dispatch:
@@ -35,9 +36,13 @@ jobs:
           open(manifest["file"], "wb").write(data)
           print("reassembled", manifest["file"], len(data), "bytes, sha256 ok")
           EOF
-          sha256sum -c MDM-by-Sufyan-v1.0.1.apk.sha256
+          sha256sum -c "$(python3 -c 'import json; print(json.load(open("MANIFEST.json"))["file"])').sha256"
 
-      - name: Upload APK to release v1.0.1
+      - name: Upload APK to its release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload v1.0.1 assets/MDM-by-Sufyan-v1.0.1.apk --clobber --repo "$GITHUB_REPOSITORY"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          FILE="$(python3 -c 'import json; print(json.load(open("assets/MANIFEST.json"))["file"])')"
+          TAG="$(basename "$FILE" .apk | sed 's/^MDM-by-Sufyan-//')"
+          echo "Uploading $FILE to release $TAG"
+          gh release upload "$TAG" "assets/$FILE" --clobber --repo "$GITHUB_REPOSITORY"
